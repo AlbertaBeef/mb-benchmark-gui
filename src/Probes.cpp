@@ -527,25 +527,70 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Axelera Metis — per-core temps from the `triton_trace` collector log. We only
-// *peek* (never enable the collector or open a Context), so we never race for
-// device ownership.
+// Axelera Metis — ONE TEMPERATURE PATH, the board controller.
 //
-// Presence is keyed on the /dev/metis-0:* node, *not* on temps being available:
-// the card is registered (with its standard SYS/AI0–AI3 sensor set, NaN until
-// data flows) as soon as the node and a `triton_trace` binary exist. This keeps
-// a present-but-silent Metis visible in the UI instead of vanishing, and lets us
-// name *why* it is silent — the peek can come back empty for several distinct
-// reasons, each surfaced through note_:
-//   - firmware/runtime version mismatch (the tool refuses to talk to the card),
-//   - the collector simply isn't running (nothing is using the device),
-//   - no `triton_trace` on the host at all.
+// `axcmd --board-temp` reads an I2C part at 0x48 over the board controller's
+// own command channel (`CMD_BOARD_CTRL_SENSOR_TEMP`, 705), published as
+// BRD<n>. One sensor on this board, a **0.0625 °C LSB**, and it is live:
+// 50.81 → 50.87 → 50.94 over a few minutes of an idle fanless card. The board
+// controller answers in any app-firmware state — it is the part that boots the
+// card — so this reads on a cold card, in bootloader, and under load alike.
+// Present in 1.7.0 and 1.8.0, so it needs no SDK upgrade.
+//
+// **THE COLLECTOR LOG RING (SYS, AI0–AI3) IS GONE — dropped 2026-12-05 at the
+// user's decision, "unreliable, suspicious".** It was five 1 °C values scraped
+// from `triton_trace --slog --peek` after raising the device log level to
+// `inf:collector`, and it was the only per-aicore instrument there was. Three
+// things ended it, and this comment is here so it is not reintroduced for the
+// per-core detail:
+//
+//   - **It freezes silently.** Measured 2026-12-03 over an 85-minute log
+//     spanning a 30-minute load cycle and a 54-minute cooldown: all five
+//     columns held exactly ONE distinct value each (45/45/44/46/46) across all
+//     5 084 rows while every other sensor moved 30–50 °C and the card's own
+//     clocks went 50 → 800 → 50 MHz. It had been stuck across an app restart.
+//     Zero variance where variance is certain is not a measurement.
+//   - **Reading it was not passive.** The ring is empty at the firmware's
+//     default log level, so the probe raised that level — a *global* device
+//     state write, and the one write any probe here made. Its trigger was
+//     "firmware present but no core_temps", which fires the instant a
+//     benchmark's axr_device_connect() finishes uploading firmware: the worst
+//     possible moment to open a second handle on this card. 2026-09-20 the
+//     write landed one second after an upload and the link went down. That was
+//     worked around with a busy gate rather than fixed.
+//   - **`triton_trace` is on the card's critical path when it runs.** On
+//     2026-12-05 a `triton_trace` process threw a kernel WARNING
+//     (`path_noexec`, fs/exec.c:118, via mmap) 977 ms before a `Link down`
+//     that killed the card — in a run where this probe had correctly declined
+//     to touch the collector. Not a demonstrated cause; reason enough not to
+//     be a second client on a card with this wedge history for a reading that
+//     is frozen half the time.
+//
+// Voyager 1.9.0 moves further away from it, dropping the device log level to
+// `err` by default for throughput — and `err` is the level the ring has to
+// raise. So the per-aicore reading is not coming back by upgrading either.
+//
+// Consequence for logs: `<bdf>_SYS` and `<bdf>_AI0..3` stop being written.
+// `csv-to-html-plot.py` still parses them, deliberately, because logs on disk
+// carry them — same rule as the pre-2026-09-03 bare `_INA228` spelling.
+//
+// There is also a proper C entry point for the board sensor —
+// `axl_dev_get_board_ctrl_sensor_temp()` in `/opt/axelera/*/include/libaxldev.h`,
+// exported from libaxldev.so. It is deliberately NOT used: calling it means
+// this probe holding an `axl_dev` handle of its own, i.e. a second opener on a
+// card with a documented wedge history, where the shell-out is the same class
+// of control-plane read the clock poll already makes safely every tick.
+//
+// **ONE COMMAND PER `axcmd` INVOCATION.** `--clock-all-actual --board-temp`
+// runs the clock command and drops the temperature one *silently*, rc=0, and
+// reversing the argv order makes no difference — the dispatch order is
+// internal. So the two reads are two processes; joining them to save a fork
+// would quietly cost the temperature.
+//
+// Presence is keyed on the /dev/metis-0:* node, not on a reading: the card
+// registers as soon as the node exists, with NaN until data flows, so a
+// present-but-silent Metis stays visible in the UI instead of vanishing.
 // ---------------------------------------------------------------------------
-// Set by Probes::set_busy() from the owner's tick. Read by AxeleraProbe before
-// the one device-state write any probe makes. Atomic because poll() may run off
-// the main thread in a future caller; the cost is nothing beside a shell-out.
-std::atomic<bool> g_device_busy{false};
-
 class AxeleraProbe : public DeviceProbe {
 public:
     const char* name() const override { return "Axelera"; }
@@ -555,56 +600,91 @@ public:
         if (nodes.empty()) return false;  // genuinely no Metis on this host
         device_ = basename_of(nodes.front());  // e.g. "metis-0:c6:0"
 
-        // NEWEST runtime, not the oldest. glob() returns sorted, so .front()
-        // is runtime-1.7.0 on a host where 1.8 is installed beside it — and a
-        // 1.7 tool against 1.8 firmware is a version mismatch the card reports
-        // and we then act on. Same rule CMake already follows for AXR_LIB.
-        auto bins = glob_paths("/opt/axelera/runtime-*/bin/triton_trace");
-        if (!bins.empty())
-            cli_ = bins.back();
-        else if (!run_capture("command -v triton_trace 2>/dev/null").empty())
-            cli_ = "triton_trace";  // on PATH
-        else
-            cli_.clear();  // no telemetry tool — device still registers
-
         bdf_ = find_pci_bdf_by_vendor(0x1f9d);  // Axelera
 
-        // Fixed sensor set for metis-0: SYS + four AI cores. Values arrive (or
-        // don't) via poll(); a silent card shows NaN, not absence.
-        static const char* kLabels[] = {"SYS", "AI0", "AI1", "AI2", "AI3"};
-        for (auto* l : kLabels) {
-            temp_metrics_.push_back({std::string("Axelera ") + l, "°C"});
-            temp_values_.push_back(kNaN);
-        }
-
-        // Per-AI-core clock, from a different tool than the temperatures:
-        // `axcmd --clock-all-actual` reports the *actual* hardware frequency
-        // per clock domain, which is the one that moves — the cores idle at
-        // 50 MHz against a configured 800. (`--get-ck-profile` returns only the
-        // configured profile and would sit flat.) One series per core, so a
-        // clock can be read against the AI0-AI3 temperature beside it.
+        // Both series come from `axcmd`, in two invocations (see the header:
+        // one command per invocation, or the second is silently dropped).
+        //
+        // Per-AI-core clock: `--clock-all-actual` reports the *actual*
+        // hardware frequency per clock domain, which is the one that moves —
+        // the cores idle at 50 MHz against a configured 800. `--get-ck-profile`
+        // returns only the configured profile and would sit flat. One series
+        // per core, so a core that never leaves idle is visible as such.
+        //
+        // NEWEST runtime, not the oldest. glob() returns sorted, so .front()
+        // is runtime-1.7.0 on a host where 1.8 sits beside it, and a 1.7 tool
+        // against 1.8 firmware is a mismatch the card reports. Same rule CMake
+        // already follows for AXR_LIB.
         auto axcmds = glob_paths("/opt/axelera/runtime-*/bin/axcmd");
         if (!axcmds.empty()) {
-            axcmd_ = axcmds.back();   // newest — see the triton_trace note above
+            axcmd_ = axcmds.back();
             for (int i = 0; i < 4; ++i) {
                 freq_metrics_.push_back({"Axelera C" + std::to_string(i), "MHz"});
                 freq_values_.push_back(kNaN);
             }
+
+            // The live temperature path (see the header): one BRD<n> series per
+            // board-controller sensor. Enumerated ONCE here rather than assumed,
+            // because the count is a property of the board and this one carries
+            // a single sensor; the metric list is fixed at discovery and the CSV
+            // header is written from it, so it cannot grow later.
+            //
+            // A failed probe still declares BRD0. The board controller answers
+            // whatever state the card's app firmware is in — it is the part that
+            // boots the card — so an empty read here is a transient (the channel
+            // does desync; an unsupported command is enough, which is how
+            // `--bc-board-phase` was found to be unimplemented on this board
+            // controller's v1.4 firmware), and a transient must not cost the
+            // column for the rest of the session.
+            auto brd = read_board_temps();
+            size_t n = brd.empty() ? 1 : brd.size();
+            for (size_t i = 0; i < n; ++i) {
+                temp_metrics_.push_back({"Axelera BRD" + std::to_string(i), "°C"});
+                temp_values_.push_back(kNaN);
+            }
+            board_count_ = n;
+        } else {
+            // No runtime on this host, so nothing can read the card. Declare
+            // the one column anyway and say why it is empty: the metric list
+            // is fixed at discovery and a column cannot appear later.
+            temp_metrics_.push_back({"Axelera BRD0", "°C"});
+            temp_values_.push_back(kNaN);
+            board_count_ = 1;
+            note_ = "axcmd not found — install the Axelera runtime";
         }
 
-        poll();  // seed values + set note_ (version mismatch / idle / no tool)
+        poll();  // seed values + set note_
         return true;
     }
 
     void poll() override {
-        auto temps = read_temps();
-        for (size_t i = 0; i < temp_values_.size(); ++i)
-            temp_values_[i] = (i < temps.size()) ? temps[i] : kNaN;
-        if (!freq_values_.empty()) {
-            auto clocks = read_clocks();
-            for (size_t i = 0; i < freq_values_.size(); ++i)
-                freq_values_[i] = (i < clocks.size()) ? clocks[i] : kNaN;
-        }
+        if (axcmd_.empty()) return;          // note_ set at discovery
+        auto brd = read_board_temps();
+        for (size_t i = 0; i < board_count_; ++i)
+            temp_values_[i] = (i < brd.size()) ? brd[i] : kNaN;
+        auto clocks = read_clocks();
+        for (size_t i = 0; i < freq_values_.size(); ++i)
+            freq_values_[i] = (i < clocks.size()) ? clocks[i] : kNaN;
+
+        // NAME WHY A READING IS MISSING, rather than leaving a bare gap. The
+        // two reads fail independently and for different reasons, and the
+        // clock one is the informative case: the board controller answers in
+        // any firmware state, while the clock command needs app firmware, so
+        // "temperature but no clocks" IS the bootloader state — which is what
+        // the card sits in after a cold boot and after a wedge. This replaces
+        // the version-mismatch banner the retired `triton_trace` peek carried;
+        // axcmd prints no such banner, so it is derived from which read
+        // succeeded instead of scraped.
+        const bool have_t = !brd.empty(), have_c = !clocks.empty();
+        if (have_t && !have_c)
+            note_ = "no app firmware — clocks unavailable until a model loads "
+                    "it (board temperature still reads)";
+        else if (!have_t && have_c)
+            note_ = "board controller did not answer — temperature unavailable";
+        else if (!have_t && !have_c)
+            note_ = "axcmd returned nothing — card unreachable";
+        else
+            note_.clear();
     }
 
 private:
@@ -623,87 +703,36 @@ private:
         return v;
     }
 
-    std::vector<double> read_temps() {
-        if (cli_.empty()) {
-            note_ = "triton_trace not found — install the Axelera runtime";
-            return {};
-        }
-        // Capture stderr too (2>&1): the version-mismatch banner prints there.
-        std::string out = run_capture("timeout 4 " + cli_ + " --device " +
-                                      device_ + " --slog --peek 2>&1");
-        static const std::regex re(R"(core_temps=\[([0-9,\s]+)\])");
-        std::vector<double> last;
+    // "0: temp_sensor0@48 = 50.81" -> 50.81, indexed by the sensor's own idx.
+    //
+    // NOT gated on whether a benchmark is running: this is a control-plane
+    // read on the same handle the clock poll already opens every tick without
+    // disturbing it, and a temperature that stopped the moment load arrived
+    // would be useless. With the collector write gone, no probe writes device
+    // state at all, so there is nothing left to gate.
+    std::vector<double> read_board_temps() {
+        if (axcmd_.empty()) return {};
+        std::string out = run_capture("timeout 4 " + axcmd_ + " --device " +
+                                      device_ + " --board-temp 2>/dev/null");
+        static const std::regex re(
+            R"((\d+)\s*:\s*\S+@[0-9a-fA-F]+\s*=\s*(-?[\d.]+))");
+        std::map<int, double> by_idx;
         for (std::sregex_iterator it(out.begin(), out.end(), re), end;
              it != end; ++it) {
-            std::vector<double> cur;
-            std::stringstream ss((*it)[1].str());
-            std::string tok;
-            while (std::getline(ss, tok, ',')) {
-                try { cur.push_back(std::stod(tok)); } catch (...) {}
-            }
-            if (!cur.empty()) last = std::move(cur);
+            try {
+                // Gated like every other temperature here: the board controller
+                // can answer an error with a parse-able line, and a fabricated
+                // in-range number beside genuine readings is worse than a gap.
+                by_idx[std::stoi((*it)[1])] = plausible_temp(std::stod((*it)[2]));
+            } catch (...) {}
         }
-
-        if (!last.empty()) {
-            note_.clear();  // nominal
-        } else {
-            // Name the reason for the empty read so the UI/log isn't cryptic.
-            std::smatch m;
-            static const std::regex vm(
-                R"RX(Actual="([^"]+)"\s+Expected="([^"]+)")RX");
-            if (std::regex_search(out, m, vm)) {
-                note_ = "device firmware " + m[1].str() + " vs tool " +
-                        m[2].str() +
-                        " — version mismatch, temps unavailable "
-                        "(run a model: the runtime loads the firmware)";
-                // Card is back in bootloader (reboot, or a driver reload). The
-                // collector level lives in volatile device state and went with
-                // it, so allow one more attempt once firmware returns.
-                collector_set_ = false;
-            } else if (g_device_busy.load(std::memory_order_relaxed)) {
-                // A benchmark owns the card. Opening a second handle on it —
-                // which is what the axcmd shell-out below does — races the
-                // runtime's firmware upload and has taken the PCIe link down.
-                // The collector is a convenience; a wedged card is not. Try
-                // again when the run ends: collector_set_ stays false.
-                note_ = "collector not enabled while a benchmark is running";
-            } else if (!collector_set_ && !collector_disabled()) {
-                // Firmware is fine but nothing is emitting core_temps, which
-                // means the collector is at its default `err` level. Raise it
-                // once, here, so temperatures work after every boot without the
-                // user remembering to run tools/axelera-temps.sh.
-                //
-                // This is the ONE piece of device state this probe changes, and
-                // it is a *global* device log level — another client sharing the
-                // card sees the busier log ring too. That is why it was
-                // originally left to the script; it is done here now because
-                // "temps never work after a boot" was the practical outcome.
-                // $MB_AXELERA_NO_COLLECTOR=1 restores the passive behaviour.
-                //
-                // Deliberately NOT the firmware: uploading that with
-                // `axcmd --fwload` breaks inference until a power cycle (see
-                // tools/axelera-temps.sh). Only the runtime may load firmware.
-                collector_set_ = true;
-                run_capture("timeout 2 " + cli_ + " --device " + device_ +
-                            " --slog-level inf:collector >/dev/null 2>&1");
-                note_ = "enabling the temperature collector…";
-            } else {
-                note_ = "collector idle — temps appear once a Metis "
-                        "app/collector is running";
-            }
-        }
-        return last;
+        std::vector<double> v;
+        for (auto& [idx, t] : by_idx) { (void)idx; v.push_back(t); }
+        return v;
     }
 
-    static bool collector_disabled() {
-        const char* e = std::getenv("MB_AXELERA_NO_COLLECTOR");
-        return e && *e && std::string(e) != "0";
-    }
-
-    std::string cli_, device_, axcmd_;
-    // One attempt per firmware-present episode; reset when the card falls back
-    // to bootloader so a reboot or driver reload re-arms it.
-    bool collector_set_ = false;
+    std::string device_, axcmd_;
+    size_t board_count_ = 0;   // board-controller series
 };
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 //
 // "Passive" = never claims a device or perturbs another application's use of
 // it: DeepX via `dxrt-cli -s` (reads the kernel driver), MemryX via sysfs/hwmon,
-// Axelera via `triton_trace --peek` (reads the collector log, no Context claim),
+// Axelera via `axcmd --board-temp` / `--clock-all-actual` (control-plane reads),
 // Qualcomm IQ via the `nsp-*-thermal` sysfs zones.
 // No GTK dependency — pure data, mirroring the Python mb-powermon probes.
 #pragma once
@@ -105,8 +105,8 @@ public:
     virtual const char* name() const = 0;
     const std::string& bdf() const { return bdf_; }
     // Optional human-readable status when a device is present but not returning
-    // data (e.g. firmware/runtime version mismatch, idle collector). Empty when
-    // the device is nominal or genuinely absent.
+    // data (e.g. a Metis in bootloader, so its clocks do not answer). Empty
+    // when the device is nominal or genuinely absent.
     const std::string& note() const { return note_; }
     // Name of another device whose color to share (empty = own color).
     const std::string& color_alias() const { return color_alias_; }
@@ -295,8 +295,8 @@ public:
     void discover(std::vector<std::string>* notes = nullptr);
 
     // Optional sink for notes raised *after* discovery — a probe's `note_` can
-    // change while running (the Axelera collector being enabled, a card falling
-    // back to bootloader). Called from poll() only when the text actually
+    // change while running (a card falling back to bootloader, a board
+    // controller going quiet). Called from poll() only when the text actually
     // changes, so it fires once per transition rather than every second.
     //
     // A plain std::function keeps Probes GTK-free and free of any dependency on
@@ -304,20 +304,11 @@ public:
     void set_note_sink(std::function<void(const std::string&)> sink) {
         note_sink_ = std::move(sink);
     }
-    // "A benchmark is running" — set by the owner from its own tick.
-    //
-    // Probes are otherwise passive readers, but ONE of them writes device
-    // state: AxeleraProbe raises the Metis log level so temperatures appear.
-    // Its trigger is "firmware is present but no core_temps", which fires the
-    // instant a benchmark's axr_device_connect() finishes uploading firmware —
-    // the single worst moment to open a second handle on that card. Measured
-    // 2026-09-20: the write landed one second after the upload, the kernel
-    // logged two firmware reloads inside that second, the PCIe link dropped
-    // and the card fell back to bootloader.
-    //
-    // Defaults to false, so a host that never sets it (mb-powermon-gui has no
-    // engine) behaves exactly as before.
-    void set_busy(bool busy);
+    // NOTE: there was a set_busy(bool) here until 2026-12-05. Every probe is
+    // now a pure reader — the Axelera collector-level write was the only
+    // device-state change any of them made, and it went with the collector
+    // ring (see AxeleraProbe in the .cpp). Nothing is left to gate, so a gate
+    // that still existed would only invite a new write to hide behind it.
     void poll();
 
     const std::vector<MetricInfo>& temp_metrics() const { return temp_metrics_; }

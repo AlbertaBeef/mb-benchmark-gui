@@ -113,7 +113,7 @@ def _clamp(v):
 def shade(hex_color, factor):
     """Lighten (factor > 1) or darken (factor < 1) a #RRGGBB colour.
 
-    A card with several sensors — DeepX T0..T3, Axelera SYS+AI0..AI3 — must stay
+    A card with several sensors — DeepX T0..T3, Axelera SYS+AI0..AI3+BRD0 — must stay
     visibly *one card* while still separating its sensors. Varying lightness
     around the card's accent does that; giving each sensor an unrelated hue (as
     the upstream fallback does, hashing on device+kind) would break the
@@ -252,7 +252,9 @@ def _classify_metric(met):
     # watching rather than trusting as two independent sensors.
     if met in ("temp", "t_sak", "sys", "ina228_temp", "emc2101", "max31855"):
         return "temp"
-    if re.match(r"^(ts|t|ai)\d+$", met):
+    # brd<n>: the Axelera board-controller sensor (axcmd --board-temp), the
+    # live counterpart to that card's frozen-prone sys/ai<n> collector ring.
+    if re.match(r"^(ts|t|ai|brd)\d+$", met):
         return "temp"
     if met == "clk" or re.match(r"^c\d+$", met):
         return "freq"
@@ -503,7 +505,7 @@ def identify_devices(telemetry, explicit, note_map, note_devices):
             ident[dev] = _vendor_of(dev)
         elif any(re.match(r"^ts\d+$", k) for k in ks):
             ident[dev] = "hailo"
-        elif "sys" in ks or any(re.match(r"^ai\d+$", k) for k in ks):
+        elif "sys" in ks or any(re.match(r"^(ai|brd)\d+$", k) for k in ks):
             ident[dev] = "axelera"
         elif any(re.match(r"^t\d+$", k) for k in ks):
             # MemryX reports power (mxa get_power); DeepX does not.
