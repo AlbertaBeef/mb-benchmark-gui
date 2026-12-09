@@ -122,6 +122,11 @@ inline bool device_accent(const std::string& device_name, Gdk::RGBA& out) {
     if (device_name == "Hailo")   { out = accent::coral();      return true; }
     if (device_name == "DeepX")   { out = accent::slate_blue(); return true; }
     if (device_name == "MemryX")  { out = accent::sage();       return true; }
+    // EdgeCortix SAKURA-II. accel_name() returns the vendor "Sakura" and
+    // SakuraProbe names its telemetry rows the same, so unlike the Qualcomm
+    // NSP below this one matches directly and its power/temperature traces
+    // fold onto the card. sand() was the last unused brand accent.
+    if (device_name == "Sakura")  { out = accent::sand();       return true; }
 
     // The Qualcomm NSP names itself after the board — "IQ9075", "QCS9075",
     // "QRB…", "SA…" — and only falls back to "Qualcomm" when the device tree

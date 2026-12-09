@@ -89,11 +89,13 @@ ACCEL_COLORS = {
     "deepx":    "#4E7CA1",   # slate blue
     "axelera":  "#E0A24B",   # amber
     "qualcomm": "#7E6699",   # plum
+    "sakura":   "#C9B896",   # sand
 }
 
 # Accel enum order — fixes series order everywhere in the app, so the legends
 # here line up with the GUI's.
-ACCEL_ORDER = ["axelera", "deepx", "hailo", "memryx", "qualcomm"]  # alphabetical, matches enum class Accel
+ACCEL_ORDER = ["axelera", "deepx", "hailo", "memryx", "qualcomm",
+               "sakura"]  # alphabetical, matches enum class Accel
 
 # Anything not identified as a card (an unmapped INA228 bridge, the board
 # ambient probe) falls back here, exactly as device_accent() returns false and
@@ -173,7 +175,17 @@ _METRIC_RE = re.compile(
     r"|CTL_NN_READY|CTL_NN"
     r"|CTL_TARGET|CTL_IN|CTL_DIE_EST"
     r"|CTL_ERR|CTL_DUTY|CTL_FF|CTL_INTEG|CTL_SAT"
-    r"|POW|TEMP|TS\d+|T\d+|N\d+-\d+|SYS|AI\d+|PCIE\d+|TOTAL|INA228"
+    # SAKURA-II (EdgeCortix), via its own BMC. T_SAK carries an underscore,
+    # so like CTL_* it has to precede the bare alternatives below or the
+    # non-greedy device capture splits "<bdf>_T_SAK" into device "<bdf>_T" +
+    # metric "SAK" and silently drops the column.
+    r"|T_SAK"
+    # POWER before POW, longest-first. The `$` anchor means POW cannot
+    # actually swallow POWER, but the bare POWER spelling was MISSING
+    # entirely until 2026-12-09, so the card's watts matched nothing and were
+    # skipped without a warning -- the failure mode this whole block exists
+    # to prevent.
+    r"|POWER|POW|V3V3|I3V3|TEMP|TS\d+|T\d+|N\d+-\d+|SYS|AI\d+|BRD\d+|PCIE\d+|TOTAL|INA228"
     r"|ENERGY|CHARGE|VBUS|CURRENT|CLK|C\d+|AIRFLOW|FAN_RPM|FAN_DUTY|EMC2101|MAX31855)$"
 )
 
@@ -193,7 +205,7 @@ def _classify_metric(met):
     # Bare "ina228" is the pre-2026-09-03 spelling of the folded shunt power
     # column, before the family suffixes were made uniform. Kept so logs
     # already on disk still plot.
-    if met in ("pow", "ina228", "ina228_power"):
+    if met in ("pow", "power", "ina228", "ina228_power"):
         return "power"
     # --- ElmorLabs PMD2: a SYSTEM meter, so every one of its readings goes to
     # the sys* charts, never the accelerator ones. Board watts are ~10x a
@@ -216,7 +228,18 @@ def _classify_metric(met):
         return "syspower"
     # emc2101 / max31855: the RA6M5 board's fan-controller die and its
     # thermocouple (bdf "usb <port>").
-    if met in ("temp", "sys", "ina228_temp", "emc2101", "max31855"):
+    # Scope channels: their own chart, never the voltage one. DC-coupled they
+    # carry the SAME quantity as that chart -- absolute rail volts -- but at
+    # 1 us instead of the INA228's 67 ms average, and PP is a difference that
+    # would read as a flat line on a 3.3 V axis. Two time bases and two units
+    # on one plot is what keeps them apart, not two different rails.
+    if met.startswith("ripple_"):
+        return "ripple"
+    # t_sak: the SAKURA-II's own die reading beside its board TEMP, both from
+    # `bmc telemetry`. They have read IDENTICALLY in every sample so far (idle
+    # and loaded alike), so one of them may simply be the other -- worth
+    # watching rather than trusting as two independent sensors.
+    if met in ("temp", "t_sak", "sys", "ina228_temp", "emc2101", "max31855"):
         return "temp"
     if re.match(r"^(ts|t|ai)\d+$", met):
         return "temp"
@@ -230,11 +253,14 @@ def _classify_metric(met):
     # Bus voltage: its own chart. Volts cannot share the watts axis, and this is
     # the series that tests whether the rail browns out under load — on the M.2
     # 3.3 V rail the lower limit is 3.003 V (3.3 V -9%).
-    if met in ("vbus", "ina228_vbus"):
+    # v3v3 / i3v3: the SAKURA-II module's own 3.3 V rail, measured by the BMC
+    # on the card itself. Accelerator rails, not system ones -- this is one
+    # card's supply, the same quantity an INA228 shunt reports for the others.
+    if met in ("vbus", "v3v3", "ina228_vbus"):
         return "voltage"
     # Current: its own chart too. Amps share an axis with nothing else here, and
     # it is the independent variable behind both the power and the voltage sag.
-    if met in ("current", "ina228_current"):
+    if met in ("current", "i3v3", "ina228_current"):
         return "current"
     # The supply meter's own volts and amps: their own charts, not the
     # accelerator ones. Same units, different subject -- 19.9 V of board input

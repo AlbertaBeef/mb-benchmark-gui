@@ -124,8 +124,61 @@ else()
   message(STATUS "INA228 power:      disabled (libftdi1 not found)")
 endif()
 
+# libps5000 (optional) — a PicoScope 5000-series USB oscilloscope, for rail
+# ripple at 1 MS/s. The INA228s average 64 conversions (~67 ms) before their
+# comparator ever sees a sample, so nothing else here can resolve a transient.
+#
+# NOT pkg-config: Pico ships no .pc file, and installs outside the default
+# search paths (/opt/picoscope). NOTE ps5000 is the ORIGINAL 5000 series
+# (5203/5204); the 5000A/B/D "FlexRes" parts are libps5000a and a DIFFERENT API
+# — linking the wrong one gives a scope that enumerates and never opens.
+find_path(PS5000_INCLUDE_DIR libps5000/ps5000Api.h PATHS /opt/picoscope/include)
+find_library(PS5000_LIB ps5000 PATHS /opt/picoscope/lib)
+if(PS5000_INCLUDE_DIR AND PS5000_LIB)
+  set(MB_HAVE_PICOSCOPE ON)
+  message(STATUS "PicoScope ripple:  ENABLED (${PS5000_LIB})")
+else()
+  set(MB_HAVE_PICOSCOPE OFF)
+  message(STATUS "PicoScope ripple:  disabled (libps5000 not found)")
+endif()
+
+# EdgeCortix SAKURA-II (MERA 2.x). Unlike every other SDK here, MERA ships no
+# system install: the shared objects live inside the MERA venv's site-packages
+# and the C++ headers only in the developer package's examples/cpp_runtime
+# tree. So both paths have to be pointed at explicitly, and SAKURA_DIR is the
+# mera_package root rather than an /opt prefix.
+#
+# $MB_SAKURA_DIR overrides. The default is where the 2.8.0 developer package
+# was unpacked on this host; a different checkout just sets -DSAKURA_DIR=...
+if(NOT DEFINED SAKURA_DIR AND DEFINED ENV{MB_SAKURA_DIR})
+  set(SAKURA_DIR "$ENV{MB_SAKURA_DIR}")
+endif()
+if(NOT DEFINED SAKURA_DIR)
+  set(SAKURA_DIR "$ENV{HOME}/mb-edgeai/EdgeCortix_Sakura_II/x86_64_pkg/mera_package")
+endif()
+set(MB_HAVE_SAKURA OFF)
+set(SAKURA_INC "${SAKURA_DIR}/examples/cpp_runtime/include")
+if(EXISTS "${SAKURA_INC}/mera_runtime.h")
+  # The libs sit under the venv, whose python version is part of the path, so
+  # glob rather than hardcode python3.10.
+  file(GLOB _sakura_libdirs "${SAKURA_DIR}/install_mera/mera-env/lib/python*/site-packages/mera2")
+  foreach(_d ${_sakura_libdirs})
+    if(EXISTS "${_d}/libmera2_runtime.so")
+      set(SAKURA_LIBDIR "${_d}")
+      break()
+    endif()
+  endforeach()
+  if(DEFINED SAKURA_LIBDIR)
+    set(MB_HAVE_SAKURA ON)
+    message(STATUS "SAKURA-II backend: ENABLED (${SAKURA_LIBDIR})")
+  endif()
+endif()
+if(NOT MB_HAVE_SAKURA)
+  message(STATUS "SAKURA-II backend: disabled (MERA headers / libs not found)")
+endif()
+
 if(NOT MB_HAVE_HAILO AND NOT MB_HAVE_DEEPX AND NOT MB_HAVE_AXELERA AND NOT MB_HAVE_MEMRYX
-   AND NOT MB_HAVE_QUALCOMM)
+   AND NOT MB_HAVE_QUALCOMM AND NOT MB_HAVE_SAKURA)
   message(WARNING "No accelerator SDK found — the GUI will build but can run "
                   "no benchmarks (telemetry only).")
 endif()
@@ -211,6 +264,25 @@ if(MB_HAVE_QUALCOMM)
   set_source_files_properties(src/qnnruntime.cpp PROPERTIES
     COMPILE_OPTIONS "-Wno-missing-field-initializers")
   target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_QUALCOMM=1)
+endif()
+
+if(MB_HAVE_SAKURA)
+  target_sources(mb-benchmark PRIVATE src/bench_sakura.cpp)
+  target_include_directories(mb-benchmark PRIVATE ${SAKURA_INC})
+  target_link_libraries(mb-benchmark PRIVATE
+    "${SAKURA_LIBDIR}/libmera2_runtime.so"
+    "${SAKURA_LIBDIR}/libmera2_plan_io.so")
+  # The MERA libs resolve their own siblings (libdna-ip-runtime-sakura2c,
+  # libmeradna-runtime, libglog) out of the venv at load time, so bake those
+  # directories into RPATH. Without it the binary links but dies at dlopen.
+  file(GLOB _sakura_rpath
+       "${SAKURA_DIR}/install_mera/mera-env/lib/python*/site-packages/mera2"
+       "${SAKURA_DIR}/install_mera/mera-env/lib/python*/site-packages/mera/mera2libs"
+       "${SAKURA_DIR}/install_mera/mera-env/lib/python*/site-packages/tvm")
+  string(REPLACE ";" ":" _sakura_rpath_str "${_sakura_rpath}")
+  set_target_properties(mb-benchmark PROPERTIES
+    BUILD_RPATH "${_sakura_rpath_str}" INSTALL_RPATH "${_sakura_rpath_str}")
+  target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_SAKURA=1)
 endif()
 
 if(FTDI_FOUND)

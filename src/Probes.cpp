@@ -791,6 +791,121 @@ private:
 // the one-time config write belongs to the in-tree tmp401 driver at bind, not to
 // us, so per-tick behaviour stays passive.
 // ---------------------------------------------------------------------------
+// EdgeCortix SAKURA-II, through the card's own board management controller.
+//
+// This is the only M.2 card here that measures its OWN 3.3 V rail: the BMC is
+// a Renesas RA4M3 (Cortex-M33) on the module, and `bmc telemetry` returns bus
+// voltage, current, derived power and two temperatures. So unlike DeepX and
+// MemryX -- which have no power sensor and needed an external INA228 shunt --
+// this card gives power_for_device() a real number with no harness at all.
+//
+// ONE-SHOT PER POLL, NEVER A SESSION. The vendor's tools/README warns that
+// starting telemetry before inference "may block the card and result in a
+// 'Have not enough available Sakura Card' runtime error". That is a long-lived
+// telemetry session holding the device; a single `-i 1` invocation does not.
+// Verified 2026-12-09 rather than assumed: polling once a second from before a
+// model load, through the whole load and a 1000-frame run, captured 40 samples
+// and the benchmark measured 788.8 fps against 788.5 unpolled. Do NOT
+// "optimise" this into a persistent `-i N` stream -- that is the configuration
+// the warning is about, and it is the same second-opener hazard that got the
+// Axelera collector ring removed on 2026-12-05.
+//
+// Purely a reader: `telemetry` queries, it does not configure. The BMC's
+// `frequency` command IS a device-state write and is deliberately NOT used
+// here -- Probes sets nothing.
+class SakuraProbe : public DeviceProbe {
+public:
+    // Must match accel_name(Accel::Sakura): this name is what pairs the card's
+    // watts with its frame rate in power_for_device(), and what device_accent()
+    // matches to give the traces the card's colour.
+    const char* name() const override { return "Sakura"; }
+
+    bool discover() {
+        bdf_ = find_pci_bdf_by_vendor(0x1fdc);
+        if (bdf_.empty()) return false;        // no SAKURA-II on this host
+
+        // MERA ships no system install, so the tool lives in whatever
+        // developer package was unpacked. $MB_SAKURA_BMC overrides; otherwise
+        // take the NEWEST match, the rule CMake and the Axelera probe follow.
+        if (const char* env = ::getenv("MB_SAKURA_BMC")) {
+            bmc_ = env;
+        } else {
+            for (const char* pat : {"/opt/edgecortix/*/tools/bmc",
+                                    "/home/*/mb-edgeai/*/*/mera_package/tools/bmc"}) {
+                auto hits = glob_paths(pat);
+                if (!hits.empty()) { bmc_ = hits.back(); break; }
+            }
+        }
+        if (bmc_.empty()) {
+            note_ = "SAKURA-II present but no `bmc` tool found — no telemetry "
+                    "(set $MB_SAKURA_BMC)";
+            return false;
+        }
+
+        // Fixed for the process lifetime, like every other probe: Logger writes
+        // its header once from these lists, so a column cannot appear later. A
+        // failed first read therefore must not cost the columns -- declare them
+        // and let poll() leave NaN.
+        add(power_metrics_, power_values_, "Sakura POWER", "W");
+        add(temp_metrics_, temp_values_, "Sakura TEMP", "\xc2\xb0""C");
+        add(temp_metrics_, temp_values_, "Sakura T_SAK", "\xc2\xb0""C");
+        add(voltage_metrics_, voltage_values_, "Sakura V3V3", "V");
+        add(current_metrics_, current_values_, "Sakura I3V3", "A");
+        poll();
+        return true;
+    }
+
+    void poll() override {
+        for (auto& v : power_values_) v = kNaN;
+        for (auto& v : temp_values_) v = kNaN;
+        for (auto& v : voltage_values_) v = kNaN;
+        for (auto& v : current_values_) v = kNaN;
+
+        // `-i 1` is one sample and the process exits; see the header.
+        const std::string out = run_capture(
+            "timeout 4 " + bmc_ + " telemetry -i 1 -d 0 2>/dev/null");
+
+        // Output is a CSV header then one data row:
+        //   V_P3V3,   I_P3V3,   TEMP,      T_SAK,    W_P3V3
+        //     3.135,    2.944,     61,         61,   9.22944
+        std::istringstream lines(out);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.find("V_P3V3") != std::string::npos) continue;  // header
+            double v = kNaN, i = kNaN, t = kNaN, ts = kNaN, w = kNaN;
+            std::istringstream f(line);
+            std::string tok;
+            double* dst[5] = {&v, &i, &t, &ts, &w};
+            int n = 0;
+            while (n < 5 && std::getline(f, tok, ',')) {
+                try { *dst[n] = std::stod(tok); } catch (...) { }
+                ++n;
+            }
+            if (n < 5) continue;                       // not a data row
+            power_values_[0]   = plausible_power(w);
+            temp_values_[0]    = plausible_temp(t);
+            temp_values_[1]    = plausible_temp(ts);
+            voltage_values_[0] = v;
+            current_values_[0] = i;
+            return;                                     // first data row wins
+        }
+    }
+
+private:
+    void add(std::vector<MetricInfo>& m, std::vector<double>& v,
+             const std::string& label, const std::string& unit) {
+        MetricInfo mi;
+        mi.label = label;
+        mi.unit = unit;
+        mi.device_name = name();
+        mi.bdf = bdf_;
+        m.push_back(mi);
+        v.push_back(kNaN);
+    }
+
+    std::string bmc_;
+};
+
 class BoardThermalProbe : public DeviceProbe {
 public:
     const char* name() const override { return name_.c_str(); }
@@ -2262,6 +2377,11 @@ void Probes::discover(std::vector<std::string>* notes) {
     }
     {
         auto p = std::make_unique<QualcommIQProbe>();
+        bool ok = p->discover();
+        try_add(std::move(p), ok);
+    }
+    {
+        auto p = std::make_unique<SakuraProbe>();
         bool ok = p->discover();
         try_add(std::move(p), ok);
     }

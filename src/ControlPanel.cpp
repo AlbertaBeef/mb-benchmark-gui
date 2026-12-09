@@ -64,6 +64,11 @@ const char* depth_tooltip(Accel a) {
                    "Measured on OSNet: 1.43x at depth 4, saturating by 8.\n\n"
                    "Always live: QNN has no async graph-execute, so this is "
                    "host-side pipelining and the card's concurrency knob.";
+        case Accel::Sakura:
+            return "Not used. MERA exposes one blocking Run() and no queue, so "
+                   "there is nothing for a depth to govern.\n\n"
+                   "Greyed out always \u2014 the card's knob is its core clock "
+                   "(50-900 MHz), set through the BMC, not frames in flight.";
     }
     return "";
 }

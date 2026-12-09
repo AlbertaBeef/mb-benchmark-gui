@@ -3,6 +3,10 @@
 // which (accelerator, mode) pairs the SDKs actually implement natively.
 #include "Bench.h"
 
+#include <cstdlib>
+#include <dlfcn.h>
+#include <thread>
+
 #ifdef MB_HAVE_HAILO
 std::unique_ptr<BenchRunner> make_hailo_runner(ApiMode mode);
 #endif
@@ -18,6 +22,9 @@ std::unique_ptr<BenchRunner> make_memryx_runner(ApiMode mode);
 #ifdef MB_HAVE_QUALCOMM
 std::unique_ptr<BenchRunner> make_qualcomm_runner(ApiMode mode);
 #endif
+#ifdef MB_HAVE_SAKURA
+std::unique_ptr<BenchRunner> make_sakura_runner(ApiMode mode);
+#endif
 #ifdef MB_HAVE_AXELERA
 void axelera_prepare_environment();
 #endif
@@ -25,12 +32,81 @@ void axelera_prepare_environment();
 void qualcomm_prepare_environment();
 #endif
 
+// MERA's host-side ops are OpenMP, and OpenMP's default thread count is the
+// core count. ON A 128-CORE HOST THAT IS CATASTROPHIC, and the right cap is
+// NOT the vendor's. Measured 2026-12-09 through this runner at 800 MHz, 1000
+// frames, fps:
+//
+//     OMP   ResNet-50   YOLOv8s      ResNet-50 is 4 subgraphs and almost no
+//       4      788.6      126.4      host work; YOLOv8s is 26 subgraphs with
+//       8      788.3      139.1      0.28 ms of reorder+ops per frame, so it
+//      16      786.6      146.7      scales with threads where ResNet-50 is
+//      24      752.7      149.2      flat and then degrades.
+//      64      697.7      148.8
+//     128      227.3        -        (unconstrained: a 71% loss)
+//
+// 16 is within 2% of BOTH models' own best. The vendor's measure.py caps
+// itself at min(4, cores), which is right for ResNet-50 and costs YOLOv8s
+// 15% -- that cap is what made our runner look 20% slower than their tool
+// until the sweep above was run. At 16 the two agree to 1.7% on YOLOv8s
+// (6.70 ms against their 6.59) and to 0.4% on ResNet-50.
+//
+// SETENV IS TOO LATE AND THAT IS THE WHOLE POINT. libmera2_runtime.so is
+// LINKED, not dlopened, so libgomp.so.1 initialises during program startup --
+// before main(), and therefore before this function can run. It reads
+// OMP_NUM_THREADS exactly once, so setting the variable here moves ResNet-50
+// from 260 to only ~324 fps instead of 789. Measured; do not "fix" this back
+// to a setenv.
+//
+// omp_set_num_threads() is the runtime API and works after initialisation.
+//
+// BUT IT SETS A PER-THREAD ICV, AND THAT DOES BITE -- an earlier version of
+// this comment said "identical to within 0.1%, so the per-thread ICV concern
+// does not bite here", which was measured with a headless driver that loads
+// and runs on the MAIN thread. The GUI does not: `BenchEngine::Worker` owns
+// its runner for the worker thread's whole life, so capping on the main
+// thread in prepare_backend_environment() left every actual benchmark running
+// at libgomp's default of one thread per core. Caught 2026-12-09 from
+// logs/mb-benchmark-20261209-075934.csv -- GUI best against the headless
+// figure: ResNet-50 499.7 vs 787.4, YOLOv8m 62.0 vs 101.5, ArcFace 1210.6 vs
+// 1726.3, YOLOv8s 146.9 vs 200.0 -- 60-73% of the rate, and erratic with it
+// (ResNet-50 bounced 188.8 / 334.6 / 499.7 across one 8 s run), which is what
+// 128-way oversubscription looks like rather than a slow card.
+//
+// So it is called from make_runner() as well, which the Worker runs on its own
+// thread (the stagger wait sits immediately before it). Both call sites stay:
+// the cap is idempotent and costs one dlsym, and keeping the main-thread one
+// means a headless driver that only calls prepare_backend_environment() still
+// gets it. It is reached with dlsym
+// rather than -fopenmp so the build gains no OpenMP dependency of its own --
+// libgomp is already in the process, pulled in by the MERA libraries. If it
+// ever isn't, the lookup fails and this degrades to a no-op: a slow
+// benchmark, never a broken one.
+//
+// CAVEAT, not yet measured: this is PROCESS-WIDE, so it caps any other
+// backend that uses OpenMP too. Nothing here suggests harm -- per-thread CPU
+// during a MemryX depth-4 run peaks at 19% of one core -- but it is not
+// verified against the other four cards. Only set when the user has not, so
+// an explicit OMP_NUM_THREADS always wins.
+static void sakura_prepare_environment() {
+    if (::getenv("OMP_NUM_THREADS")) return;   // an explicit value always wins
+    unsigned n = std::thread::hardware_concurrency();
+    if (n == 0) n = 4;                          // unknowable: the vendor's cap
+    if (n > 16) n = 16;                         // see the table above
+    if (auto* f = reinterpret_cast<void (*)(int)>(
+            ::dlsym(RTLD_DEFAULT, "omp_set_num_threads")))
+        f(static_cast<int>(n));
+}
+
 void prepare_backend_environment() {
 #ifdef MB_HAVE_AXELERA
     axelera_prepare_environment();
 #endif
 #ifdef MB_HAVE_QUALCOMM
     qualcomm_prepare_environment();
+#endif
+#ifdef MB_HAVE_SAKURA
+    sakura_prepare_environment();
 #endif
 }
 
@@ -75,6 +151,12 @@ bool api_mode_is_native(Accel a, ApiMode m) {
         case Accel::Axelera:
         case Accel::Qualcomm:
             return m == ApiMode::Sync;
+        // Sakura has BOTH natively: MeraRuntime::Run() and RunAsync(), which
+        // returns a RunHandle with Wait/WaitFor/Ready. The vendor supports it,
+        // which is what this predicate means -- see api_mode_note() for why it
+        // nevertheless buys no throughput.
+        case Accel::Sakura:
+            return true;
     }
     return false;
 }
@@ -98,6 +180,8 @@ bool accel_has_both_api_modes(Accel a) {
             return true;
         case Accel::Qualcomm:
             return false;
+        case Accel::Sakura:
+            return true;
     }
     return false;
 }
@@ -120,6 +204,7 @@ ApiMode accel_default_api_mode(Accel a) {
         case Accel::Qualcomm:
             return ApiMode::Async;
         case Accel::Axelera:
+        case Accel::Sakura:
             return ApiMode::Sync;
     }
     return ApiMode::Async;
@@ -135,11 +220,29 @@ const char* accel_sole_api_mode_note(Accel a) {
             return "";   // both modes offered since 1.8; see api_mode_note()
         case Accel::Qualcomm:
             return "Sync only \u2014 QNN has no async graph-execute";
+        case Accel::Sakura:
+            return "";   // both offered; see api_mode_note()
     }
     return "";
 }
 
 const char* api_mode_note(Accel a, ApiMode m) {
+    // Sakura is checked BEFORE the native early-return, because its async mode
+    // is native AND WORSE: mera_runtime.h states only one run may be in flight
+    // per MeraRuntime and a second RunAsync() throws, so it is a thread hop
+    // around the same serialised device rather than a pipeline.
+    //
+    // Measured 2026-12-09, ResNet-50, 800 MHz, 1000 frames, this runner:
+    //     sync   788.7 / 788.4 / 788.2 fps   (0.06% spread)
+    //     async  295.7 / 197.8 fps           (2.7-4x slower, and erratic)
+    // The variance is the handoff, not the device -- sync on this part is one
+    // of the most repeatable figures in this project.
+    //
+    // Offered anyway, on the Axelera precedent: the entry point is genuinely
+    // the vendor's, so hiding it would make the UI disagree with the SDK. But
+    // without this note a mode that is "supported" reads as the faster one.
+    if (a == Accel::Sakura && m == ApiMode::Async)
+        return "1 run in flight \xc2\xb7 measured 2.7-4x SLOWER than sync";
     if (api_mode_is_native(a, m)) return "";
     if (a == Accel::Axelera) {
         // Measured, not feared: it runs. What it cannot do is use a
@@ -171,6 +274,14 @@ std::unique_ptr<BenchRunner> make_runner(Accel a, ApiMode mode, std::string* err
 #endif
 #ifdef MB_HAVE_QUALCOMM
         case Accel::Qualcomm: return make_qualcomm_runner(mode);
+#endif
+#ifdef MB_HAVE_SAKURA
+        case Accel::Sakura:
+            // On THIS thread, not just the main one: the OpenMP cap is a
+            // per-thread ICV and the Worker owns the runner for its own
+            // thread's life. See sakura_prepare_environment() above.
+            sakura_prepare_environment();
+            return make_sakura_runner(mode);
 #endif
         default: break;
     }

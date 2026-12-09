@@ -116,6 +116,11 @@ const char* accel_name(Accel a) {
         // Consequence: the Graphs/Accelerators filter cannot fold the board's
         // thermal rows onto this card — see MainWindow::apply_graph_filter.
         case Accel::Qualcomm: return "Qualcomm";
+        // Like Qualcomm, the vendor rather than the board: the BMC reports
+        // boardName "S2M2" / variant "S16NFN" for this M.2 module, which says
+        // nothing a user would recognise. SakuraProbe names its telemetry rows
+        // "Sakura" too, so unlike Qualcomm this one DOES fold onto the card.
+        case Accel::Sakura:   return "Sakura";
     }
     return "?";
 }
@@ -127,6 +132,7 @@ const char* accel_vendor(Accel a) {
         case Accel::Axelera: return "axelera";
         case Accel::MemryX:  return "memryx";
         case Accel::Qualcomm: return "qualcomm";
+        case Accel::Sakura:   return "sakura";
     }
     return "?";
 }
@@ -163,6 +169,12 @@ bool accel_compiled_in(Accel a) {
 #else
             return false;
 #endif
+        case Accel::Sakura:
+#ifdef MB_HAVE_SAKURA
+            return true;
+#else
+            return false;
+#endif
     }
     return false;
 }
@@ -182,7 +194,8 @@ static unsigned accel_pci_vendor(Accel a) {
         case Accel::DeepX:    return 0x1ff4;
         case Accel::Hailo:    return 0x1e60;
         case Accel::MemryX:   return 0x1fe9;
-        case Accel::Qualcomm: return 0;
+        case Accel::Qualcomm: return 0;  // SoC-integrated, nothing on the bus
+        case Accel::Sakura:   return 0x1fdc;
     }
     return 0;
 }
@@ -390,10 +403,15 @@ void Catalog::resolve_paths() {
 }
 
 void Catalog::refresh_presence() {
-    // An Axelera artifact is a directory of blobs; everything else is a file.
+    // Two cards ship a DIRECTORY rather than a file, for different reasons:
+    // an Axelera artifact is a directory of blobs, and a MERA deployment is a
+    // project tree (mera.plan + mera.json + compiled subgraphs). Everything
+    // else is a single file. Getting this wrong is silent -- the artifact just
+    // reads as "(pending)" forever while sitting on disk.
     auto exists = [](Accel a, const std::string& p) {
         std::error_code ec;
-        return a == Accel::Axelera ? fs::is_directory(p, ec) : fs::is_regular_file(p, ec);
+        const bool dir = (a == Accel::Axelera || a == Accel::Sakura);
+        return dir ? fs::is_directory(p, ec) : fs::is_regular_file(p, ec);
     };
     for (auto& a : artifacts_) a.present = exists(a.accel, a.path);
 

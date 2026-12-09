@@ -28,8 +28,13 @@
 // order the backends were written in). Changed deliberately, as a whole-project
 // reorder: see the note on "append, never insert" below, and keep
 // Probes::discover() and tools/csv-to-html-plot.py's ACCEL_ORDER in step.
-enum class Accel { Axelera, DeepX, Hailo, MemryX, Qualcomm };
-inline constexpr int kAccelCount = 5;
+// APPENDED, NEVER INSERTED -- accel_index()/accel_at() are raw casts, so a
+// card's position indexes watts[], Catalog::vendors_[] and every graph series.
+// Sakura (2026-12-09) appends AND keeps the alphabetical order this enum has
+// had since 2026-10-31, because S follows Q; that is luck, not licence. An
+// insert is still a whole-project change -- see CLAUDE.md.
+enum class Accel { Axelera, DeepX, Hailo, MemryX, Qualcomm, Sakura };
+inline constexpr int kAccelCount = 6;
 
 inline int accel_index(Accel a) { return static_cast<int>(a); }
 inline Accel accel_at(int i) { return static_cast<Accel>(i); }
