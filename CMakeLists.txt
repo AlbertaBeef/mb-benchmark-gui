@@ -292,4 +292,14 @@ if(FTDI_FOUND)
   target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_FTDI=1)
 endif()
 
+if(MB_HAVE_PICOSCOPE)
+  # Its own translation unit, not part of Probes.cpp: ps5000Api.h and
+  # libftdi1/ftdi.h both declare an unscoped global `NONE` and cannot be
+  # included together. See src/scope_pico.h.
+  target_sources(mb-benchmark PRIVATE src/scope_pico.cpp)
+  target_include_directories(mb-benchmark PRIVATE ${PS5000_INCLUDE_DIR})
+  target_link_libraries(mb-benchmark PRIVATE ${PS5000_LIB})
+  target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_PICOSCOPE=1)
+endif()
+
 install(TARGETS mb-benchmark RUNTIME DESTINATION bin)

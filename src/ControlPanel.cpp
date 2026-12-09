@@ -749,6 +749,152 @@ ControlPanel::ControlPanel(const Catalog& catalog)
             "screen, and drops them from the axis. They are read and logged "
             "either way.");
 
+        // PicoScope: like the Fan below, a control that ACTS rather than a
+        // display switch — hence `Capture` and not `Enabled`. Its row sits here
+        // because the instruments are listed in discover() order and the scope
+        // probe is registered last.
+        {
+            scope_row_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
+            auto* lbl = Gtk::make_managed<Gtk::Label>("PicoScope");
+            lbl->set_xalign(0.0);
+            lbl->set_width_chars(12);
+            lbl->set_valign(Gtk::Align::START);
+            scope_row_->append(*lbl);
+            scope_capture_.set_label("Capture");
+            scope_capture_.set_active(false);
+            scope_capture_.set_tooltip_text(
+                "Claim the oscilloscope and stream rail ripple into the "
+                "PicoScope graph and the CSV. WHILE THIS IS ON NO OTHER PROGRAM "
+                "CAN USE THE SCOPE — the driver grants it to one process at a "
+                "time — so PicoScope's own software will report no device until "
+                "it is switched off again. The columns exist either way and "
+                "read as gaps while it is off. Which rail each input is on "
+                "comes from config/picoscope.conf.");
+            scope_row_->append(scope_capture_);
+            scope_follow_run_.set_label("Arm Trigger");
+            scope_follow_run_.set_active(false);
+            scope_follow_run_.set_tooltip_text(
+                "Arm the block trigger NOW and wait for it. Takes effect the "
+                "moment it is ticked — it is not tied to a benchmark, because "
+                "the event this exists to catch can happen during the card's "
+                "own bring-up, before Start is ever pressed.\n\n"
+                "WHILE IT WAITS THE STREAMING COLUMNS STOP. Block and "
+                "streaming are mutually exclusive on this instrument, so the "
+                "per-second MIN/MAX read as gaps until the trigger fires — "
+                "which is itself a usable marker for when the window was "
+                "open. The capture lands beside the session log with a .meta "
+                "sidecar giving the derived trigger time.\n\n"
+                "Needs Capture on and a trigger configured on the row below; "
+                "untriggered it would fire the instant it was armed.");
+            conns_.push_back(scope_follow_run_.signal_toggled().connect([this] {
+                sig_scope_follow_.emit(scope_follow_run_.get_active());
+            }));
+            scope_row_->append(scope_follow_run_);
+            scope_status_.set_xalign(0.0);
+            scope_status_.add_css_class("dim-label");
+            scope_row_->append(scope_status_);
+            scope_row_->set_visible(false);
+            conns_.push_back(scope_capture_.signal_toggled().connect([this] {
+                sig_scope_capture_.emit(scope_capture_.get_active());
+            }));
+            box->append(*scope_row_);
+
+            // THE TRIGGER, on its own line. Three controls, and they are
+            // three because that is what distinguishes one trigger from
+            // another on this rail: WHICH side of the shunt, HOW far it has
+            // to move, and HOW LONG it has to stay there. The third is the
+            // one that matters and the one a scope's simple trigger cannot
+            // express -- measured 2026-12-06, the event holds CHB under
+            // 3.16 V for 300 us while the rail's own single-sample noise
+            // reaches lower for 0.21 us, so depth alone cannot separate them
+            // and duration can.
+            //
+            // The DIRECTION is shown and not editable. It comes from
+            // config/picoscope.conf and it chooses the SHAPE of the trigger,
+            // not merely its sense: `below`/`above` arm the pulse-width
+            // qualifier and `falling`/`rising` arm a plain edge. A combo
+            // offering all four would let the duration spin go dead without
+            // saying so. Better to show which shape is armed than to offer a
+            // choice the row then has to explain away.
+            scope_trig_row_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+            {
+                auto* tl = Gtk::make_managed<Gtk::Label>("Trigger");
+                tl->set_xalign(0.0);
+                tl->set_width_chars(12);
+                tl->set_valign(Gtk::Align::START);
+                scope_trig_row_->append(*tl);
+
+                scope_trig_ch_.append("CHA");
+                scope_trig_ch_.append("CHB");
+                scope_trig_ch_.set_active(0);
+                scope_trig_ch_.set_tooltip_text(
+                    "Which scope input the trigger watches. CHA is the supply "
+                    "side of the shunt and CHB the card side; which rail each "
+                    "is clipped to comes from config/picoscope.conf. The card "
+                    "side is the one that moves furthest.");
+                scope_trig_row_->append(scope_trig_ch_);
+
+                scope_trig_dir_.set_text("below");
+                scope_trig_dir_.add_css_class("dim-label");
+                scope_trig_dir_.set_tooltip_text(
+                    "From config/picoscope.conf. `below`/`above` arm a "
+                    "pulse-width-qualified trigger and use the duration; "
+                    "`falling`/`rising` arm a plain edge and ignore it.");
+                scope_trig_row_->append(scope_trig_dir_);
+
+                scope_trig_v_.set_adjustment(Gtk::Adjustment::create(3.16, 0.0, 5.0, 0.01, 0.1));
+                scope_trig_v_.set_digits(2);
+                scope_trig_v_.set_width_chars(5);
+                scope_trig_v_.set_tooltip_text(
+                    "Threshold in volts, absolute. 0 disarms the trigger and "
+                    "the capture opens its window as soon as it is asked to. "
+                    "The usable range is the channel's own: these inputs sit "
+                    "on \u00b15 V DC, one 8-bit code being 39.37 mV, so a "
+                    "threshold inside the rail's own dither is crossed "
+                    "constantly and leaves the duration doing all the work.");
+                scope_trig_row_->append(scope_trig_v_);
+                auto* vu = Gtk::make_managed<Gtk::Label>("V");
+                vu->add_css_class("dim-label");
+                scope_trig_row_->append(*vu);
+
+                auto* fl = Gtk::make_managed<Gtk::Label>("for >");
+                fl->add_css_class("dim-label");
+                scope_trig_row_->append(*fl);
+
+                scope_trig_us_.set_adjustment(Gtk::Adjustment::create(10, 0, 100000, 1, 10));
+                scope_trig_us_.set_digits(0);
+                scope_trig_us_.set_width_chars(6);
+                scope_trig_us_.set_tooltip_text(
+                    "How long the signal must stay past the threshold, in "
+                    "microseconds, before the scope triggers. 0 means a plain "
+                    "edge with no qualifier. The instrument counts SAMPLES, so "
+                    "what it is actually given depends on the timebase; the "
+                    "completion note in the log reports both.");
+                scope_trig_row_->append(scope_trig_us_);
+                auto* uu = Gtk::make_managed<Gtk::Label>("\u00b5s");
+                uu->add_css_class("dim-label");
+                scope_trig_row_->append(*uu);
+
+                // One handler for all three. `scope_trig_sync_` is what keeps
+                // seeding from emitting: set_scope_trigger() drives the
+                // widgets, and without the guard that would send the config's
+                // own values straight back at the probe as if the user had
+                // typed them.
+                auto emit = [this] {
+                    if (scope_trig_sync_) return;
+                    sig_scope_trigger_.emit(
+                        scope_trig_ch_.get_active_row_number() == 1 ? 1 : 0,
+                        scope_trig_v_.get_value(), scope_trig_below_,
+                        scope_trig_us_.get_value());
+                };
+                conns_.push_back(scope_trig_ch_.signal_changed().connect(emit));
+                conns_.push_back(scope_trig_v_.signal_value_changed().connect(emit));
+                conns_.push_back(scope_trig_us_.signal_value_changed().connect(emit));
+                scope_trig_row_->set_visible(false);
+                box->append(*scope_trig_row_);
+            }
+        }
+
         // Fan: a duty control rather than a display switch. Its traces sit on
         // the Airflow graph and are always drawn.
         {
@@ -1254,6 +1400,34 @@ void ControlPanel::set_ina228_present(bool present) {
 void ControlPanel::set_powerz_present(bool present) {
     if (powerz_row_) powerz_row_->set_visible(present);
 }
+void ControlPanel::set_scope_present(bool present) {
+    if (scope_row_) scope_row_->set_visible(present);
+    if (scope_trig_row_) scope_trig_row_->set_visible(present);
+}
+
+// Seeded from the config at startup, and NOT emitting while it does -- see
+// the `scope_trig_sync_` note on the handler. The same rule the Fan row
+// follows for the board's reported duty: a control that overwrote the
+// hardware with its own default the moment the app opened would be worse
+// than no control.
+void ControlPanel::set_scope_trigger(int ch, double volts, bool below, double us) {
+    scope_trig_sync_ = true;
+    scope_trig_below_ = below;
+    scope_trig_ch_.set_active(ch == 1 ? 1 : 0);
+    scope_trig_v_.set_value(volts);
+    scope_trig_us_.set_value(us);
+    // The word says which SHAPE is armed, not just which sense: with no
+    // dwell there is no qualifier and the trigger is a plain edge, so
+    // calling it `below` would claim a trigger the instrument did not get.
+    scope_trig_dir_.set_text(us > 0.0 ? (below ? "below" : "above")
+                                      : (below ? "falling" : "rising"));
+    scope_trig_sync_ = false;
+}
+
+void ControlPanel::set_scope_status(const std::string& text) {
+    scope_status_.set_text(text);
+}
+
 void ControlPanel::set_fan_present(bool present) {
     if (fan_row_) fan_row_->set_visible(present);
 }

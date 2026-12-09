@@ -189,6 +189,17 @@ _METRIC_RE = re.compile(
     r"|ENERGY|CHARGE|VBUS|CURRENT|CLK|C\d+|AIRFLOW|FAN_RPM|FAN_DUTY|EMC2101|MAX31855)$"
 )
 
+# Scope ripple: `<device>_<RAIL>_{MIN,MAX,PP}`, where RAIL is free text from
+# config/picoscope.conf and so cannot be enumerated like the PMD2's rails.
+# A SEPARATE pattern rather than another alternative in _METRIC_RE, because
+# there the non-greedy device capture would eat the rail: "usb 5-2_AXCARD_MIN"
+# would split as device "usb 5-2_AXCARD" + metric "MIN" and invent a phantom
+# device for every rail. Here the rail is captured deliberately, as group 2.
+#
+# The values are VOLTS, like every other voltage column -- the GUI scales to mV
+# for display only -- so this chart does the same conversion at plot time.
+_RIPPLE_RE = re.compile(r"^(.+?)_([A-Za-z0-9][A-Za-z0-9.+-]*)_(MIN|MAX|PP)$")
+
 # Benchmark columns: <vendor>_<metric>, vendor being accel_vendor().
 _BENCH_RE = re.compile(
     r"^(" + "|".join(ACCEL_ORDER) + r")_(fps|fps_per_w|mj_per_frame|cfg)$"
@@ -342,6 +353,15 @@ def parse_header(header):
         m = _METRIC_RE.match(col)
         if m:
             telemetry.append((m.group(1), m.group(2).lower(), i, col))
+            continue
+        # AFTER _METRIC_RE, deliberately: _RIPPLE_RE's rail group is loose
+        # enough to match things like "..._FAN_RPM", so the specific list has
+        # to have first refusal. Tested by the suffix that follows.
+        m = _RIPPLE_RE.match(col)
+        if m:
+            telemetry.append((m.group(1),
+                              "ripple_" + m.group(2).lower() + "_" + m.group(3).lower(),
+                              i, col))
             continue
         if col.startswith("adafruit"):
             telemetry.append((col, "pow", i, col))
@@ -896,6 +916,7 @@ def build_datasets(rows, telemetry, bench, ident, overlays, t0, bucket_size):
     sysvolts = []                   # inline supply meter, board input (V)
     sysamps  = []                   # inline supply meter, board input (A)
     airflow  = []                   # FS3000 on an RA6M5 board (m/s)
+    ripple   = []                   # PicoScope channels, volts at 1 us
     fps, eff, energy = [], [], []
     idle = set()
 
@@ -941,6 +962,18 @@ def build_datasets(rows, telemetry, bench, ident, overlays, t0, bucket_size):
             sysvolts.append(style(label, series, color, [], 0.1))
         elif kind == "syscurrent":
             sysamps.append(style(label, series, color, [], 0.1))
+        elif kind == "ripple":
+            # Logged in volts and DRAWN IN VOLTS since the channels went
+            # DC-coupled (config/picoscope.conf): MIN and MAX are the rail's
+            # absolute volts inside the second, so they belong on the same unit
+            # as the bus-voltage chart above. This used to scale x1000 to match
+            # the GUI, which did the same; both changed together, and the CSV
+            # was always volts so no column changed meaning.
+            # MIN dashed, MAX dotted, PP solid: PP is the summary and should
+            # read as the strongest line of the three.
+            tail = met.rsplit("_", 1)[-1]
+            dash = [6, 4] if tail == "min" else [2, 3] if tail == "max" else []
+            ripple.append(style(label, series, color, dash, 0.1))
         elif kind == "airflow":
             if met in ("fan_rpm", "fan_duty", "ctl_duty"):
                 div, note = (1000.0, "krpm") if met == "fan_rpm" else (10.0, "% ÷ 10")
@@ -991,7 +1024,7 @@ def build_datasets(rows, telemetry, bench, ident, overlays, t0, bucket_size):
                 "tension": 0, "showLine": True})
 
     return (power, temp, freq, accum, volts, amps,
-            syspower, sysvolts, sysamps, airflow, fps, eff, energy, idle)
+            syspower, sysvolts, sysamps, airflow, ripple, fps, eff, energy, idle)
 
 
 # ---------------------------------------------------------------------------
@@ -1268,7 +1301,7 @@ def main():
                                    threshold=args.phase_threshold)
 
     (power, temp, freq, accum, volts, amps,
-     syspower, sysvolts, sysamps, airflow, fps, eff, energy, idle) = build_datasets(
+     syspower, sysvolts, sysamps, airflow, ripple, fps, eff, energy, idle) = build_datasets(
         rows, telemetry, bench, ident, overlays, t0, bucket_size)
 
     runs = extract_runs(rows, context, bench, t0,
@@ -1292,6 +1325,13 @@ def main():
          # NOT zero-based: the whole question is a ~200 mV sag on a 3.3 V rail,
          # which is invisible on a 0..3.3 axis.
          "y_label": "bus voltage (V)", "unit": "V", "zero_based": False},
+        {"title": "PicoScope", "canvas": "rippleChart", "datasets": ripple,
+         # Mirrors the GUI's section order: under the rail voltage, because it
+         # answers what that trace cannot at 1 Hz -- where the rail actually
+         # went inside the second. Not zero-based: the whole signal sits near
+         # 3.2 V and a zero floor would flatten it, exactly as for the chart
+         # above; PP rides near the bottom because it is a difference.
+         "y_label": "rail volts at 1 us (V)", "unit": "V", "zero_based": False},
         {"title": "Accelerator Current", "canvas": "currChart", "datasets": amps,
          # Also not zero-based: draw reads negative on this rig, so a zero floor
          # would clip every trace out of view.
@@ -1338,7 +1378,7 @@ def main():
     print(f"  series: {n_power} power, {len(syspower)} syspower, "
           f"{len(sysvolts)} sysvoltage, {len(sysamps)} syscurrent, "
           f"{len(temp)} temperature, {len(freq)} frequency, "
-          f"{len(airflow)} airflow, "
+          f"{len(airflow)} airflow, {len(ripple)} ripple, "
           f"{len(accum)} accum, {len(fps)} fps, {len(eff)} efficiency, "
           f"{len(energy)} energy, {len(volts)} voltage, {len(amps)} current")
     print(f"  runs: {len(runs)}, messages: {len(messages)}, "

@@ -114,6 +114,54 @@ public:
     bool ina228_shown() const { return ina228_enabled_.get_active(); }
     bool powerz_shown() const { return powerz_enabled_.get_active(); }
 
+    // The PicoScope row. It is spelled `Capture`, NOT `Enabled`, and that is
+    // deliberate: in this section `Enabled` means a pure view filter that hides
+    // traces and drops nothing, and a fourth switch using the same word for a
+    // hardware action would be the same confusion as the two rival
+    // "Accelerators" checkbox sets that had to be merged in 2026-09-18. This
+    // one ACTS, like the Fan rows below it — ps5000OpenUnit() claims the scope
+    // for this process alone, so while it is on, Pico's own GUI cannot see the
+    // instrument at all.
+    //
+    // Default OFF, so launching the app never quietly takes the scope away.
+    // Nothing is seeded from hardware, unlike the fan duty: seeding would mean
+    // opening the device to ask, which is the very thing the switch gates.
+    void set_scope_present(bool present);
+    void set_scope_status(const std::string& text);
+    bool scope_capture() const { return scope_capture_.get_active(); }
+    sigc::signal<void(bool)>& signal_scope_capture_changed() {
+        return sig_scope_capture_;
+    }
+
+    // `With benchmark` arms the capture from Start and releases it on Stop.
+    // It is an OPT-IN rather than the new behaviour of Start, because the
+    // reason Capture defaults off is that this process claims the instrument
+    // and Pico's own software then cannot see it at all -- making every run
+    // take the scope would break driving the two side by side, which is how
+    // the waveform captures were taken in the first place.
+    bool scope_follow_run() const { return scope_follow_run_.get_active(); }
+    // Ticking it POWERS THE INSTRUMENT UP THERE AND THEN. ps5000OpenUnit()
+    // measures 4.0 s on this part -- it is the whole of the delay, and every
+    // call after it is milliseconds -- so leaving it until Start would put
+    // four seconds between the button and the capture. Ticking this is the
+    // user saying "I am about to run", which is the right moment to pay it.
+    sigc::signal<void(bool)>& signal_scope_follow_changed() {
+        return sig_scope_follow_;
+    }
+    // Drives the WIDGET, so the toggle handler runs and the single path to
+    // probes_ is the same one a click takes. Setting probes_ directly here
+    // would leave the switch showing the opposite of what the hardware does.
+    void set_scope_capture(bool on) { scope_capture_.set_active(on); }
+
+    // Seed the trigger row from whatever the config supplied, WITHOUT
+    // emitting: the row must show what the probe was configured with rather
+    // than overwrite it with a widget default at startup. Same rule the Fan
+    // row follows for the board's own duty.
+    void set_scope_trigger(int ch, double volts, bool below, double us);
+    sigc::signal<void(int, double, bool, double)>& signal_scope_trigger_changed() {
+        return sig_scope_trigger_;
+    }
+
     // Fan duty for an RA6M5 board's EMC2101. Unlike the switches above this
     // one ACTS: each change sends `fan <percent>` to the board. The row is
     // hidden until MainWindow finds a board with a fan.
@@ -294,6 +342,28 @@ private:
     Gtk::CheckButton ina228_enabled_{"Enabled"};
     Gtk::Box* powerz_row_ = nullptr;
     Gtk::CheckButton powerz_enabled_{"Enabled"};
+    // The PicoScope row: a hardware claim, not a display filter — see
+    // set_scope_present() for why it is not called `Enabled`.
+    Gtk::Box* scope_row_ = nullptr;
+    Gtk::CheckButton scope_capture_;
+    Gtk::CheckButton scope_follow_run_;
+    Gtk::Label scope_status_;
+    sigc::signal<void(bool)> sig_scope_capture_;
+    sigc::signal<void(bool)> sig_scope_follow_;
+
+    // The block trigger. Three controls, because three are what distinguish
+    // one trigger from another here: WHICH rail, HOW far it has to move, and
+    // HOW LONG it has to stay there. The direction is shown but not editable
+    // -- it comes from config/picoscope.conf, so the row cannot claim a shape
+    // the instrument was not given.
+    Gtk::Box* scope_trig_row_ = nullptr;
+    Gtk::ComboBoxText scope_trig_ch_;
+    Gtk::Label scope_trig_dir_;
+    Gtk::SpinButton scope_trig_v_;
+    Gtk::SpinButton scope_trig_us_;
+    bool scope_trig_below_ = true;
+    bool scope_trig_sync_ = false;      // true while seeding, to not emit
+    sigc::signal<void(int, double, bool, double)> sig_scope_trigger_;
     Gtk::Box* fan_row_ = nullptr;
     Gtk::SpinButton fan_duty_;
     bool fan_synced_ = false;    // first readback taken; the spin is the user's

@@ -217,6 +217,39 @@ public:
     // where the board's estimate can be scored against the truth after a run.
     const std::vector<MetricInfo>& ctl_metrics() const { return ctl_metrics_; }
     const std::vector<double>& ctl_values() const { return ctl_values_; }
+    // Rail ripple (V) from a USB oscilloscope: the signed MIN and MAX
+    // excursion seen within the tick, and their difference. Its own family, not
+    // part of voltage_, for the reason that keeps syspower_ out of power_: these
+    // are tens of millivolts where voltage_ carries 3.3 V absolute, so sharing
+    // that axis would flatten the ripple into the bottom pixel row — and they
+    // are a different *quantity*, an excursion about the rail's own average
+    // rather than the rail's value.
+    //
+    // They are EXCURSIONS because the channel is AC-coupled, which is forced:
+    // the scope is 8-bit with no analogue offset, so a DC-coupled 3.3 V rail
+    // lands on the +-5 V range at ~39 mV/LSB and cannot answer a 100 mV
+    // question. See config/picoscope.conf. Absolute volts stay with the INA228.
+    const std::vector<MetricInfo>& ripple_metrics() const { return ripple_metrics_; }
+    const std::vector<double>& ripple_values() const { return ripple_values_; }
+
+    // Open or release the instrument. Only a probe that holds an exclusive
+    // device claim overrides this — today the PicoScope, whose ps5000OpenUnit()
+    // takes the scope for this process alone, so holding it open would stop
+    // Pico's own GUI using the instrument. Defaults to a no-op, so every other
+    // probe is unaffected.
+    //
+    // Deliberately NOT applied from the GUI thread's poll(): the implementation
+    // records the wish and its own thread does the open or close, because
+    // ps5000OpenUnit() can take seconds and this app's freeze history is
+    // blocking calls on the main loop.
+    virtual void set_capture(bool /*on*/) {}
+    virtual bool capturing() const { return false; }
+    // One block capture to a file. Default no-op: only the scope has one.
+    virtual void request_block(const std::string& /*path*/, unsigned /*samples*/) {}
+    virtual void set_trigger(int, double, bool, double) {}
+    virtual bool trigger(int&, double&, bool&, double&) const { return false; }
+    virtual std::string diagnose() { return {}; }
+    virtual unsigned block_generation() const { return 0; }
 
 protected:
     std::vector<MetricInfo> temp_metrics_;
@@ -245,6 +278,8 @@ protected:
     std::vector<double> fan_values_;
     std::vector<MetricInfo> ctl_metrics_;
     std::vector<double> ctl_values_;
+    std::vector<MetricInfo> ripple_metrics_;
+    std::vector<double> ripple_values_;
     std::string bdf_;
     std::string note_;
     std::string color_alias_;
@@ -325,6 +360,45 @@ public:
     // charge_; see DeviceProbe for why.
     const std::vector<MetricInfo>& ctl_metrics() const { return ctl_metrics_; }
     const std::vector<double>& ctl_values() const { return ctl_values_; }
+    // Rail ripple (V) from a USB oscilloscope; see DeviceProbe for why this is
+    // its own family and why the values are excursions rather than volts.
+    const std::vector<MetricInfo>& ripple_metrics() const { return ripple_metrics_; }
+    const std::vector<double>& ripple_values() const { return ripple_values_; }
+
+    // Whether a scope was found, and the switch that claims or releases it.
+    //
+    // The metrics exist either way: the lists are fixed for the process
+    // lifetime (Logger writes the header once), so a column cannot appear when
+    // the switch is flicked. With capture off the values are simply gaps —
+    // exactly the rule the RA6M5's BRD0 follows.
+    //
+    // Default is OFF, so launching the app never quietly takes the instrument
+    // away from Pico's own GUI. Unlike the fan, there is nothing to seed from
+    // hardware, because seeding would mean opening the device to ask.
+    bool has_scope() const;
+    void set_scope_capture(bool on);
+    bool scope_capturing() const;
+    // Ask the scope for ONE waveform at its fastest timebase, written to
+    // `path` in PicoScope's own CSV layout. Records a wish; the scope thread
+    // pauses streaming, takes it and resumes -- so this never blocks the
+    // caller, which is the GTK tick.
+    void request_scope_block(const std::string& path, unsigned samples);
+    unsigned scope_block_generation() const;
+
+    // The block trigger, settable while the app runs. `below` false means
+    // above; `us` is the dwell the pulse-width qualifier demands, and 0
+    // selects a plain edge instead. Takes effect on the next block.
+    void set_scope_trigger(int ch, double volts, bool below, double us);
+    bool scope_trigger(int& ch, double& volts, bool& below, double& us) const;
+    // The scope probe's own live note — `armed`, `TRIGGERED`, a refused
+    // claim. Empty when it has nothing to say.
+    std::string scope_note() const;
+
+    // ONE-SHOT INA228 DIAGNOSTIC, not part of poll(). Reads CONFIG,
+    // SHUNT_CAL, VSHUNT, CURRENT and VBUS from every shunt and reports the
+    // arithmetic, so a disagreement with the scope can be attributed to the
+    // connection or to the calibration. Pure reads; changes no device state.
+    std::string shunt_diagnostic() const;
     // Whether any probe can drive a fan, and the command to do it. Applies to
     // every such probe; returns true if at least one accepted it.
     bool has_fan_control() const;
@@ -370,6 +444,8 @@ private:
     std::vector<double> fan_values_;
     std::vector<MetricInfo> ctl_metrics_;
     std::vector<double> ctl_values_;
+    std::vector<MetricInfo> ripple_metrics_;
+    std::vector<double> ripple_values_;
     // devices_ indices, emission order for every folded family.
     std::vector<size_t> dev_order_;
     std::function<void(const std::string&)> note_sink_;

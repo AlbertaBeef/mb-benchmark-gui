@@ -161,6 +161,28 @@ private:
     // be loggable. Cleared on stop.
     std::vector<BenchItem> run_items_;
 
+    // Telemetry -> PicoScope -> `with benchmark`: Start arms the scope and then
+    // DEFERS the run until the instrument reports capturing. ps5000OpenUnit()
+    // takes ~3 s and happens on the probe's own thread, so starting both at
+    // once would leave the first seconds of the run -- the interesting ones --
+    // uncovered. The wait is driven from on_tick rather than by blocking,
+    // because blocking the GUI thread is this app's whole freeze history.
+    std::vector<BenchItem> pending_items_;
+    int pending_ticks_ = 0;
+    // Did THIS run claim the scope? A Capture the user switched on by hand is
+    // theirs and must survive the run's end, so the release on Stop is gated
+    // on having armed it here rather than on the checkbox alone.
+    bool scope_armed_by_run_ = false;
+    static constexpr int kScopeArmTicks = 10;   // then start anyway, with a note
+    void begin_run(const std::vector<BenchItem>& items);
+    void begin_run_now(const std::vector<BenchItem>& items);
+    // The run waits for the block capture's window to open before starting the
+    // engine; see begin_run(). kScopeOpenTicks bounds that wait.
+    std::vector<BenchItem> opening_items_;
+    int opening_ticks_ = 0;
+    unsigned scope_block_gen_ = 0;
+    static constexpr int kScopeOpenTicks = 5;
+
     // Automation state. `auto_phase_s_` counts seconds inside the current phase
     // (running or idling); `auto_owns_run_` distinguishes a run automation
     // started from one the user started by hand, which it must never cut short.
@@ -249,6 +271,15 @@ private:
     std::vector<Gtk::Label*> accum_values_;
     std::vector<AggEntry> accum_sum_labels_;
     std::vector<LegendRow> accum_rows_;
+    // Rail ripple from the scope. The row aggregate is the MINIMUM, like the
+    // voltage graph's and for the same reason: a supply problem is the deepest
+    // excursion, and a mean or a max hides exactly the sample that matters.
+    // Over a channel's MIN/MAX/PP triplet the min is the MIN series, which is
+    // the dip.
+    GraphArea* ripple_graph_ = nullptr;
+    std::vector<Gtk::Label*> ripple_values_;
+    std::vector<AggEntry> ripple_min_labels_;
+    std::vector<LegendRow> ripple_rows_;
     GraphArea* vbus_graph_ = nullptr;
     std::vector<Gtk::Label*> vbus_values_;
     std::vector<AggEntry> vbus_min_labels_;

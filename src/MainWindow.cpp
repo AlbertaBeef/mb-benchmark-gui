@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 
+#include <ctime>
+
 #include <glib.h>
 #include <glibmm/main.h>
 #include <glibmm/markup.h>
@@ -282,6 +284,11 @@ MainWindow::MainWindow(AutomationPlan plan)
         // charge. Appended last for the same positional reason as the two
         // above, and mirrored at the end of the telem insert in on_tick().
         add(probes_.ctl_metrics());
+        // Scope ripple, appended after ctl for the same positional reason, and
+        // mirrored at the end of the telem insert in on_tick(). Volts, like
+        // every other voltage column here — the graph scales to mV for display
+        // only, exactly as the Airflow graph scales rpm and duty.
+        add(probes_.ripple_metrics());
         const std::string path = Logger::default_path();
         if (!path.empty() && log_.open(path, cols))
             notes.push_back("logging to " + path);
@@ -358,6 +365,93 @@ MainWindow::MainWindow(AutomationPlan plan)
         sigc::mem_fun(*this, &MainWindow::apply_time_range));
     controls_->signal_graph_filter_changed().connect(
         sigc::mem_fun(*this, &MainWindow::apply_graph_filter));
+    // Ticking `with benchmark` powers the instrument up now rather than at
+    // Start: ps5000OpenUnit() is 4.0 s on this part and every later call is
+    // milliseconds, so paying it here is the difference between a capture that
+    // begins ~50 ms after the button and one that begins four seconds after.
+    // Unticking does NOT release the scope -- that is what `Capture` is for,
+    // and taking the instrument away from someone who only changed their mind
+    // about automation would be the surprising half of the pair.
+    // The trigger row acts: each change reaches the scope immediately and
+    // applies to the NEXT block, so a capture already waiting is not
+    // disturbed. Logged as a note, because the trigger appears in no column
+    // and a CSV would otherwise not say what the capture was armed with.
+    controls_->signal_scope_trigger_changed().connect(
+        [this](int ch, double v, bool below, double us) {
+            probes_.set_scope_trigger(ch, v, below, us);
+            char b[160];
+            std::snprintf(b, sizeof b,
+                          "scope trigger: %s %s %.4g V%s",
+                          ch == 1 ? "CHB" : "CHA",
+                          us > 0.0 ? (below ? "below" : "above")
+                                   : (below ? "falling" : "rising"),
+                          v, us > 0.0 ? "" : " (plain edge)");
+            std::string note(b);
+            if (us > 0.0) {
+                char d[48];
+                std::snprintf(d, sizeof d, " held > %.4g us", us);
+                note += d;
+            }
+            if (v <= 0.0) note = "scope trigger: off \u2014 the window opens when asked";
+            log_.note(note);
+        });
+
+    controls_->signal_scope_capture_changed().connect([this](bool on) {
+        // Claiming or releasing the instrument changes what a whole family of
+        // columns means — gaps before, readings after — and the switch appears
+        // nowhere else in the CSV, so the transition is logged for the same
+        // reason every automation transition is: otherwise a gap in the ripple
+        // columns cannot be told from the scope having failed.
+        probes_.set_scope_capture(on);
+        log_.note(on ? "scope capture on — the instrument is claimed by this app"
+                     : "scope capture off — the instrument is free again");
+    });
+
+    // ARM TRIGGER — takes effect immediately, and is not tied to a run.
+    // It replaced a `with benchmark` box that armed the block from Start.
+    // That was wrong for this investigation: the event can happen during the
+    // card's own bring-up, before Start is ever pressed, so a window that
+    // only opens at Start can miss it entirely. Arming is now the user's own
+    // act, at the moment they choose.
+    //
+    // It costs the streaming columns while it waits — block and streaming are
+    // mutually exclusive on ps5000 — so the per-second MIN/MAX read as gaps
+    // until the trigger fires. That gap is itself the marker for when the
+    // window was open.
+    controls_->signal_scope_follow_changed().connect([this](bool on) {
+        if (!on) return;                    // unticking cannot recall a block
+        if (!probes_.scope_capturing()) {
+            log_.note("Arm Trigger: the scope is not captured — tick Capture first");
+            controls_->set_scope_status("not armed: Capture is off");
+            return;
+        }
+        int tch = 0; double tv = 0.0, tus = 0.0; bool tbelow = true;
+        if (!probes_.scope_trigger(tch, tv, tbelow, tus) || tv <= 0.0) {
+            log_.note("Arm Trigger: no trigger configured — it would fire at once");
+            controls_->set_scope_status("not armed: no trigger set");
+            return;
+        }
+        std::string base = log_.path();
+        const std::size_t dot = base.rfind('.');
+        if (dot != std::string::npos) base.erase(dot);
+        char stamp[32];
+        const std::time_t now = std::time(nullptr);
+        std::tm tm{};
+        localtime_r(&now, &tm);
+        std::strftime(stamp, sizeof stamp, "%H%M%S", &tm);
+        const std::string path = base.empty()
+            ? std::string("scope-armed-") + stamp + ".csv"
+            : base + "-armed-" + stamp + ".csv";
+        probes_.request_scope_block(path, 0);
+        char b[220];
+        std::snprintf(b, sizeof b,
+                      "scope armed: %s %s %.4g V held > %.4g us — waiting "
+                      "(streaming suspended) -> %s",
+                      tch == 1 ? "CHB" : "CHA", tbelow ? "below" : "above",
+                      tv, tus, path.c_str());
+        log_.note(b);
+    });
+
     controls_->signal_fan_duty_changed().connect([this](double pct) {
         // A setting that changes what the airflow and temperature columns
         // measure, so it goes in the log; the readback in FAN_DUTY confirms it.
@@ -506,6 +600,45 @@ MainWindow::MainWindow(AutomationPlan plan)
                                  // top edge without flattening the sag; Max mode
                                  // grows it if a rail ever runs higher.
                                  /*min_axis_max=*/3.4),
+            /*expanded=*/false));
+    }
+
+    // Rail ripple, immediately under the rail voltage it belongs to: the
+    // voltage graph says where the rail sits, this one says how far it moved
+    // inside the second — which at 1 Hz the voltage graph structurally cannot.
+    //
+    // DRAWN AND LOGGED IN VOLTS. This used to scale x1000 at push() because the
+    // channels were AC-coupled and a row of signed excursions reads better in
+    // millivolts. They are DC-coupled now (config/picoscope.conf), so MIN and
+    // MAX carry the rail's ABSOLUTE volts at 1 us and belong on the same unit
+    // as the Accelerator Voltage graph directly above -- 3.21 V, not 3210 mV.
+    // The CSV was always volts and is unchanged, so no column changes meaning.
+    //
+    // Consequence worth knowing: PP is a DIFFERENCE (~0.1 V) sharing an axis
+    // with two absolutes (~3.2 V), so it sits near the floor. Under AC all
+    // three were the same magnitude. Don't "fix" that by scaling PP -- it
+    // would be the only series on the plot in a different unit.
+    if (!probes_.ripple_metrics().empty()) {
+        graphs->append(make_section(
+            "PicoScope (V)",
+            build_metric_section(probes_.ripple_metrics(),
+                                 colors_for(probes_.ripple_metrics()),
+                                 /*fixed_temp_axis=*/false,
+                                 [](double v) {
+                                     char b[24];
+                                     std::snprintf(b, sizeof b, "%.3f V", v);
+                                     return std::string(b);
+                                 },
+                                 ripple_graph_, ripple_values_,
+                                 "No oscilloscope found.",
+                                 &ripple_min_labels_, &ripple_rows_,
+                                 // One 8-bit LSB on the +-5 V range this rail
+                                 // has to sit on (no analogue offset on this
+                                 // family) is 39.37 mV, so a floor of 0.2 V is
+                                 // ~5 LSB -- enough that quantisation noise
+                                 // cannot fill the plot, while Max mode grows
+                                 // it to the rail for a real reading.
+                                 /*min_axis_max=*/0.2),
             /*expanded=*/false));
     }
 
@@ -715,6 +848,16 @@ MainWindow::MainWindow(AutomationPlan plan)
         controls_->set_powerz_present(powerz);
         controls_->set_fan_present(probes_.has_fan_control());
         controls_->set_fan_loop_present(probes_.has_fan_loop());
+        controls_->set_scope_present(probes_.has_scope());
+        // SEED THE TRIGGER ROW FROM THE CONFIG, not the other way round. The
+        // probe is already configured by the time we get here, so the widgets
+        // must show what it holds; set_scope_trigger() does not emit, so this
+        // cannot send a widget default back and overwrite it.
+        {
+            int tch = 0; double tv = 0.0, tus = 0.0; bool tbelow = true;
+            if (probes_.scope_trigger(tch, tv, tbelow, tus))
+                controls_->set_scope_trigger(tch, tv, tbelow, tus);
+        }
     }
 
     apply_range_mode();
@@ -1135,7 +1278,10 @@ void MainWindow::tick_automation() {
             controls_->apply_automation_settings(
                 auto_plan_.settings_for(auto_step_));
             on_start_stop();
-            auto_owns_run_ = engine_.active();
+            // A run deferred while the scope arms is still a run this plan
+            // owns -- reading engine_.active() alone would see `false` for a
+            // few ticks and skip the step as unrunnable.
+            auto_owns_run_ = engine_.active() || !pending_items_.empty();
             auto_first_ = false;
             auto_phase_s_ = 0.0;
             auto_fan_last_ = -1.0;   // re-assert for this step, even if unchanged
@@ -1384,11 +1530,28 @@ void MainWindow::advance_automation_step() {
 }
 
 void MainWindow::on_start_stop() {
+    // A press while the scope is still coming up cancels the pending run
+    // rather than queueing a second one, and hands the instrument back.
+    if (!pending_items_.empty()) {
+        pending_items_.clear();
+        pending_ticks_ = 0;
+        if (scope_armed_by_run_) { controls_->set_scope_capture(false);
+                                   scope_armed_by_run_ = false; }
+        controls_->set_running(false);
+        controls_->set_status("Start cancelled while the scope was arming.");
+        log_.note("scope arm cancelled before the run started");
+        return;
+    }
     if (engine_.active()) {
         engine_.stop();          // returns at once; workers are joined off-thread
         controls_->set_running(false);
         run_status_.clear();
         run_items_.clear();
+        // Release the instrument so Pico's own software can have it back --
+        // but only if this run is what claimed it. A Capture switched on by
+        // hand is the user's and is left alone.
+        if (scope_armed_by_run_) { controls_->set_scope_capture(false);
+                                   scope_armed_by_run_ = false; }
         return;                  // on_tick reports "stopping" / "stopped"
     }
 
@@ -1400,10 +1563,24 @@ void MainWindow::on_start_stop() {
         return;
     }
 
+    begin_run(items);
+}
+
+void MainWindow::begin_run(const std::vector<BenchItem>& items) {
     // Deliberately no graph reset: the traces are a continuous record across
     // start/stop, so successive runs can be compared against each other on the
     // same axis instead of each one wiping the last.
 
+    // NOTHING IS ARMED FROM HERE ANY MORE. A block used to be requested at
+    // Start, with the run deferred until the window opened. `Arm Trigger`
+    // replaced that: the event can precede the benchmark, so the window has
+    // to be the user's to open, not Start's. See the Arm Trigger handler.
+    begin_run_now(items);
+}
+
+// The second half of begin_run(), reached either directly (no scope capture
+// wanted) or from on_tick() once the capture window is open.
+void MainWindow::begin_run_now(const std::vector<BenchItem>& items) {
     engine_.start(items, controls_->target_fps());
     run_items_ = items;   // the engine does not expose these afterwards
 
@@ -1522,6 +1699,7 @@ void MainWindow::apply_graph_filter() {
     };
     by_device(power_graph_, probes_.power_metrics(), power_rows_);
     by_device(accum_graph_, probes_.energy_metrics(), accum_rows_);
+    by_device(ripple_graph_, probes_.ripple_metrics(), ripple_rows_);
     by_device(vbus_graph_, probes_.voltage_metrics(), vbus_rows_);
     by_device(syspower_graph_, probes_.syspower_metrics(), syspower_rows_);
     by_device(sysvbus_graph_, probes_.sysvoltage_metrics(), sysvbus_rows_);
@@ -1553,7 +1731,7 @@ std::vector<GraphArea*> MainWindow::all_graphs() {
     std::vector<GraphArea*> v;
     for (GraphArea* g : {sysvbus_graph_, syscurr_graph_, syspower_graph_,
                          vbus_graph_, curr_graph_, power_graph_, accum_graph_,
-                         temp_graph_, freq_graph_, airflow_graph_,
+                         ripple_graph_, temp_graph_, freq_graph_, airflow_graph_,
                          fps_.graph, eff_.graph, energy_.graph}) {
         if (g) v.push_back(g);
     }
@@ -1597,6 +1775,36 @@ bool MainWindow::on_tick() {
     // still be inside a vendor SDK call after stop() returns.
     probes_.set_busy(engine_.active() || engine_.stopping());
     probes_.poll();
+
+    // Telemetry -> PicoScope -> `with benchmark`: the run was deferred at Start
+    // so the scope could claim the instrument first. Begin it the moment the
+    // probe reports capturing -- or give up waiting and run anyway, because a
+    // refused claim (Pico's own software holding the scope) must not silently
+    // swallow the run the user asked for. Either way the CSV says which it was.
+    // Stage two: the block was requested; start the run once its window is
+    // open. See begin_run() for why the request alone is not enough.
+    if (!opening_items_.empty()) {
+        const bool open = probes_.scope_block_generation() != scope_block_gen_;
+        if (open || ++opening_ticks_ >= kScopeOpenTicks) {
+            const auto items = opening_items_;
+            opening_items_.clear();
+            opening_ticks_ = 0;
+            if (!open) log_.note("scope block window never opened — starting anyway");
+            begin_run_now(items);
+        }
+    }
+    if (!pending_items_.empty()) {
+        const bool live = probes_.scope_capturing();
+        if (live || ++pending_ticks_ >= kScopeArmTicks) {
+            const auto items = pending_items_;
+            pending_items_.clear();
+            log_.note(live ? "scope armed; starting the benchmark"
+                           : "scope did not come up in time — starting the "
+                             "benchmark without it");
+            pending_ticks_ = 0;
+            begin_run(items);
+        }
+    }
 
     // A hidden trace must not reach a legend aggregate. The Graphs and
     // Telemetry filters both hide series, so without this a row could report
@@ -1783,6 +1991,25 @@ bool MainWindow::on_tick() {
     // loop that saturates or faults says so without anyone asking.
     if (probes_.has_fan_loop())
         controls_->set_fan_loop_status(probes_.fan_control_status());
+    if (probes_.has_scope()) {
+        // Reports whether the claim is actually HELD, not what was asked for:
+        // a refused open leaves the box ticked while the scope belongs to
+        // another program, and the box alone would then be a lie. The probe's
+        // own note carries the reason and reaches the log through the sink.
+        // THE PROBE'S OWN NOTE WINS. This line used to be a hard-coded
+        // "streaming at 1 MS/s" keyed only on scope_capturing(), which meant
+        // it overwrote `armed: …`, `TRIGGERED …` and every refusal within one
+        // tick — so a scope sitting armed and waiting looked exactly like one
+        // streaming, which is precisely the indication this row exists to
+        // give. Seen 2026-12-06 13:15: the CSV recorded the arming, the
+        // status line never showed it.
+        const std::string sn = probes_.scope_note();
+        controls_->set_scope_status(
+            !sn.empty() ? sn
+                        : (probes_.scope_capturing()
+                               ? "streaming at 1 MS/s"
+                               : "idle — scope free for other software"));
+    }
 
     const auto& pv = probes_.power_values();
     if (!pv.empty() && static_cast<int>(pv.size()) == power_graph_->series_count()) {
@@ -1876,6 +2103,36 @@ bool MainWindow::on_tick() {
                 if (!std::isnan(spv[k]) && spv[k] > hi) hi = spv[k];
             }
             a.label->set_text(std::isinf(hi) ? "max —" : "max " + fmt_power(hi));
+        }
+    }
+
+    // Scope channels, in volts -- the unit the probe publishes and the CSV
+    // already carries, so nothing is scaled here. A NaN stays NaN so
+    // capture-off reads as a gap.
+    {
+        const auto& rv = probes_.ripple_values();
+        if (ripple_graph_ && !rv.empty() &&
+            static_cast<int>(rv.size()) == ripple_graph_->series_count()) {
+            std::vector<double> mv(rv.begin(), rv.end());
+            ripple_graph_->push(mv);
+            for (size_t i = 0; i < ripple_values_.size() && i < mv.size(); ++i) {
+                char b[24];
+                if (std::isnan(mv[i])) std::snprintf(b, sizeof b, "—");
+                else std::snprintf(b, sizeof b, "%.3f V", mv[i]);
+                ripple_values_[i]->set_text(b);
+            }
+            for (const auto& a : ripple_min_labels_) {
+                double lo = std::numeric_limits<double>::infinity();
+                for (int k = a.start;
+                     k < a.start + a.count && k < static_cast<int>(mv.size()); ++k) {
+                    if (!counted(ripple_graph_, k)) continue;
+                    if (!std::isnan(mv[k]) && mv[k] < lo) lo = mv[k];
+                }
+                char b[24];
+                if (std::isinf(lo)) std::snprintf(b, sizeof b, "min —");
+                else std::snprintf(b, sizeof b, "min %.3f V", lo);
+                a.label->set_text(b);
+            }
         }
     }
 
@@ -1998,6 +2255,8 @@ bool MainWindow::on_tick() {
         telem.insert(telem.end(), fnv.begin(), fnv.end());
         const auto& ctv = probes_.ctl_values();
         telem.insert(telem.end(), ctv.begin(), ctv.end());
+        const auto& rpv = probes_.ripple_values();
+        telem.insert(telem.end(), rpv.begin(), rpv.end());
 
         Logger::Row row;
         row.telemetry = &telem;

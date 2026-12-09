@@ -21,7 +21,15 @@
 #include <libftdi1/ftdi.h>
 #endif
 
+// NOT ps5000Api.h — it and libftdi1/ftdi.h both declare an unscoped global
+// `NONE` and cannot share a translation unit. scope_pico.h is SDK-free by
+// design, so it is included unconditionally and the config loader below parses
+// picoscope.conf even on a host with no Pico SDK; only scope_pico.cpp and
+// PicoScopeProbe are gated on MB_HAVE_PICOSCOPE.
+#include "scope_pico.h"
+
 #include <chrono>
+#include <mutex>
 #include <thread>
 
 #include <algorithm>
@@ -1368,6 +1376,175 @@ inline std::map<std::string, RailSpec> load_label_map() {
     }
     return m;
 }
+
+// Optional user map: which voltage rail each PicoScope input is clipped to, and
+// how that channel is configured. Same search order and same line syntax as the
+// INA228 map, one file along:
+//   1. $MB_PICOSCOPE_CONFIG
+//   2. <repo>/config/picoscope.conf
+//   3. $XDG_CONFIG_HOME/mb-benchmark-gui/picoscope.conf
+//
+// Keys are "<serial>.A" / "<serial>.B"; values "<label>[, ac|dc][, <range>]".
+//
+// The serial says WHICH instrument the file describes; it does not select one.
+// ps5000 has no open-by-serial entry point (that is a 5000A feature), so the
+// probe opens the only unit present and then compares its serial against this
+// file, noting a mismatch rather than labelling a different scope's channels
+// with these rails. config/picoscope.conf carries the rest of the reasoning,
+// including why `ac` is the default and why `dc` is almost always wrong here.
+//
+// Deliberately kept free of the ps5000 header: the range arrives as a name and
+// a full-scale voltage, and pico:: alone turns that into a driver enum. That is
+// what lets this loader — and so the whole config file — be read and tested on
+// a host with no Pico SDK installed.
+using ScopeChan = scope::ChannelSpec;
+using ScopeSpec = scope::Spec;
+// Full-scale volts for each range the driver offers. Names are matched
+// case-insensitively; an unknown name leaves the default in place rather than
+// being fatal, so an older binary still maps the rail.
+inline double scope_range_volts(const std::string& low) {
+    static const std::map<std::string, double> k = {
+        {"10mv", 0.010}, {"20mv", 0.020}, {"50mv", 0.050}, {"100mv", 0.100},
+        {"200mv", 0.200}, {"500mv", 0.500}, {"1v", 1.0},    {"2v", 2.0},
+        {"5v", 5.0},      {"10v", 10.0},    {"20v", 20.0},  {"50v", 50.0},
+    };
+    auto it = k.find(low);
+    return it == k.end() ? 0.0 : it->second;
+}
+inline std::vector<ScopeSpec> load_scope_map() {
+    std::vector<std::string> candidates;
+    if (const char* e = std::getenv("MB_PICOSCOPE_CONFIG")) {
+        candidates.push_back(e);
+    } else {
+        const std::string exe = exe_dir();
+        if (!exe.empty()) candidates.push_back(exe + "/../config/picoscope.conf");
+        std::string base;
+        if (const char* x = std::getenv("XDG_CONFIG_HOME")) base = x;
+        else if (const char* h = std::getenv("HOME")) base = std::string(h) + "/.config";
+        if (!base.empty()) candidates.push_back(base + "/mb-benchmark-gui/picoscope.conf");
+    }
+    std::string path;
+    for (const auto& c : candidates) {
+        std::ifstream probe(c);
+        if (probe) { path = c; break; }
+    }
+    std::vector<ScopeSpec> out;
+    unsigned block_samples = 0, block_ns = 0;   // bare global keys
+    int trig_ch = 0; double trig_v = 0.0; bool trig_rise = true;
+    unsigned trig_pre = 25; double trig_wait = 30.0, trig_us = 0.0;
+    if (path.empty()) return out;
+    std::ifstream f(path);
+    if (!f) return out;
+    auto trim = [](std::string v) {
+        size_t a = v.find_first_not_of(" \t\r\n");
+        size_t b = v.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
+    };
+    auto lower = [](std::string v) {
+        for (auto& c : v) c = (char)std::tolower((unsigned char)c);
+        return v;
+    };
+    std::string line;
+    while (std::getline(f, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
+        if (key.empty() || val.empty()) continue;
+        // A bare global key, applied to every instrument this file
+        // describes. Tested before the <serial>.<channel> split, which would
+        // otherwise discard it for having no dot.
+        if (lower(key) == "block_samples") {
+            block_samples = (unsigned)std::strtoul(val.c_str(), nullptr, 10);
+            continue;
+        }
+        if (lower(key) == "block_ns") {
+            block_ns = (unsigned)std::strtoul(val.c_str(), nullptr, 10);
+            continue;
+        }
+        // `block_trigger = <CHA|CHB> <above|below|rising|falling> <volts>
+        //                  [dwell us] [pre %] [wait s]`
+        //
+        // One key rather than six, because the six are meaningless apart: a
+        // threshold with no channel, or an edge with no threshold, is not a
+        // half-configured trigger, it is a broken one.
+        //
+        // THE DIRECTION WORD CHOOSES THE KIND OF TRIGGER. `rising`/`falling`
+        // are a plain edge; `above`/`below` are the pulse-width-qualified
+        // form and take the dwell. They are not interchangeable -- see
+        // scope_pico.h for why only the second separates the event from this
+        // 8-bit front end's single-sample noise -- so a dwell given with
+        // `falling` is ignored rather than silently changing the shape.
+        if (lower(key) == "block_trigger") {
+            std::istringstream ts(val);
+            std::string chs, dirs;
+            double volts = 0.0, us = 0.0, pre = 25.0, wait = 30.0;
+            if (ts >> chs >> dirs >> volts) {
+                const std::string d = lower(dirs);
+                trig_ch = (lower(chs) == "chb" || lower(chs) == "b") ? 1 : 0;
+                trig_rise = (d != "falling" && d != "below");
+                trig_v = volts;
+                const bool qualified = (d == "above" || d == "below");
+                if (ts >> us && qualified) trig_us = us;
+                if (ts >> pre) trig_pre = (unsigned)pre;
+                if (ts >> wait) trig_wait = wait;
+            }
+            continue;
+        }
+        // Split the key at its LAST '.', because a serial may contain one.
+        const size_t dot = key.find_last_of('.');
+        if (dot == std::string::npos || dot + 2 != key.size()) continue;
+        const char c = (char)std::toupper((unsigned char)key[dot + 1]);
+        if (c != 'A' && c != 'B') continue;
+        const std::string serial = key.substr(0, dot);
+        if (serial.empty()) continue;
+
+        ScopeChan spec;
+        std::size_t start = 0;
+        for (int field = 0;; ++field) {
+            const std::size_t comma = val.find(',', start);
+            const std::string tok = trim(val.substr(
+                start, comma == std::string::npos ? comma : comma - start));
+            const std::string low = lower(tok);
+            if (field == 0) {
+                spec.label = tok;
+            } else if (low == "ac" || low == "dc") {
+                spec.dc = (low == "dc");
+            } else if (const double v = scope_range_volts(low)) {
+                spec.range_name = tok;
+                spec.range_v = v;
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        if (spec.label.empty()) continue;
+        spec.set = true;
+        ScopeSpec* dst = nullptr;
+        for (auto& e : out)
+            if (e.serial == serial) { dst = &e; break; }
+        if (!dst) {
+            out.push_back(ScopeSpec{});
+            dst = &out.back();
+            dst->serial = serial;
+        }
+        dst->ch[c == 'A' ? 0 : 1] = spec;
+    }
+    if (block_samples)
+        for (auto& e : out) e.block_samples = block_samples;
+    if (trig_v > 0.0)
+        for (auto& e : out) {
+            e.trigger_ch = trig_ch;
+            e.trigger_v = trig_v;
+            e.trigger_rise = trig_rise;
+            e.trigger_us = trig_us;
+            e.trigger_pre = trig_pre;
+            e.trigger_wait_s = trig_wait;
+        }
+    if (block_ns)
+        for (auto& e : out) e.block_ns = block_ns;
+    return out;
+}
 }  // namespace rails
 
 #if MB_HAVE_FTDI
@@ -1516,7 +1693,7 @@ struct Ina228 {
     uint8_t addr = 0x40;
     double current_lsb = 0.0;
     enum Reg : uint8_t {
-        CONFIG = 0x00, ADC_CONFIG = 0x01, SHUNT_CAL = 0x02,
+        CONFIG = 0x00, ADC_CONFIG = 0x01, SHUNT_CAL = 0x02, VSHUNT = 0x04,
         VBUS = 0x05, DIETEMP = 0x06, CURRENT = 0x07, POWER = 0x08,
         ENERGY = 0x09, CHARGE = 0x0A, DIAG_ALRT = 0x0B, BUVL = 0x0F,
         DEVICE_ID = 0x3F,
@@ -1590,6 +1767,24 @@ struct Ina228 {
     double power(bool* ok) { return read24(POWER, ok) * 3.2 * current_lsb; }  // W
     // Bus voltage. 24-bit register, 20-bit result in bits 23:4, 195.3125 uV/LSB.
     double bus_voltage(bool* ok) { return read24_raw20(VBUS, ok) * 195.3125e-6; }
+    // THE RAW SHUNT VOLTAGE, read only by the diagnostic below.
+    //
+    // It is NOT in the polled families, and the reason this file gives for
+    // that still holds: VSHUNT / CURRENT is always the programmed resistance,
+    // so it cannot check the shunt against itself. What it CAN do is check the
+    // chip against an independent instrument. The scope straddles the same two
+    // terminals, so VSHUNT is the one register that says whether a
+    // disagreement is about the VOLTAGE (a connection problem) or about the
+    // SCALING (a calibration problem).
+    //
+    // Signed, 20 bits inside 24, sign-extended from bit 19 like CURRENT.
+    // 312.5 nV/LSB at ADCRANGE = 0, which is what configure() writes; the
+    // diagnostic reads CONFIG back rather than assuming it.
+    double shunt_voltage(bool* ok, bool adcrange_low) {
+        uint32_t raw = read24_raw20(VSHUNT, ok);
+        if (raw & 0x80000) raw |= 0xFFF00000u;
+        return (double)(int32_t)raw * (adcrange_low ? 78.125e-9 : 312.5e-9);
+    }
     // Current. Same 20-in-24 layout as VBUS but SIGNED, so read24_raw20() is the
     // wrong helper on its own — unsigned it would report ~1.05 MA instead of
     // -3.9 A. Sign-extend from bit 19, the same way charge() does from bit 39.
@@ -1786,6 +1981,39 @@ private:
     int usb_bus_, usb_addr_;
     std::string port_, name_;
     std::unique_ptr<ftdi::Ft232hI2c> bus_;
+    std::string diagnose() override {
+        std::string out;
+        char b[400];
+        for (size_t i = 0; i < sensors_.size(); ++i) {
+            auto& s = sensors_[i];
+            bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5 = false;
+            const uint16_t cfg = s.read16(ftdi::Ina228::CONFIG, &ok1);
+            const uint16_t cal = s.read16(ftdi::Ina228::SHUNT_CAL, &ok2);
+            // ADCRANGE is CONFIG bit 4: 0 = +/-163.84 mV (312.5 nV/LSB),
+            // 1 = +/-40.96 mV (78.125 nV/LSB). Read back, never assumed --
+            // getting this wrong is a silent factor of four.
+            const bool lo = (cfg & 0x0010) != 0;
+            const double vsh = s.shunt_voltage(&ok3, lo);
+            const double cur = s.current(&ok4);
+            const double vb = s.bus_voltage(&ok5);
+            if (!(ok1 && ok2 && ok3 && ok4 && ok5)) { out += "INA228 read failed; "; continue; }
+            // The shunt the chip BELIEVES it has, from its own calibration --
+            // SHUNT_CAL = 13107.2e6 * current_lsb * R, inverted. If this is
+            // not 15 mOhm the scaling is wrong; if it is, and the scope still
+            // disagrees about the voltage, the connection is.
+            const double r_implied = cal / (13107200000.0 * s.current_lsb);
+            std::snprintf(b, sizeof b,
+                "INA228#%zu: CONFIG 0x%04X (ADCRANGE %d, +/-%s mV), SHUNT_CAL %u, "
+                "current_lsb %.4f mA; VSHUNT %.4f mV, CURRENT %.4f A, VBUS %.4f V; "
+                "VSHUNT/CURRENT = %.2f mOhm, SHUNT_CAL implies %.2f mOhm; ",
+                i, cfg, lo ? 1 : 0, lo ? "40.96" : "163.84", cal,
+                s.current_lsb * 1000.0, vsh * 1000.0, cur, vb,
+                cur != 0.0 ? 1000.0 * vsh / cur : 0.0, r_implied * 1000.0);
+            out += b;
+        }
+        return out;
+    }
+
     std::vector<ftdi::Ina228> sensors_;
     bool invert_ = false;   // ina228.conf `invert` — reversed IN+/IN- on this rail
     int undervolt_count_ = 0, last_undervolt_count_ = 0;
@@ -2303,6 +2531,155 @@ private:
 
 }  // namespace
 
+// Is a Pico scope on the USB bus? Pure sysfs — no device open, exactly like
+// accel_present()'s PCI scan, so asking costs nothing and cannot take the
+// instrument away from another client. Yields the USB port-path, reported as
+// the probe's bdf ("usb 5-2"), matching the form the INA228 bridges and the
+// PMD2 already use. Unconditional: it needs no SDK, only sysfs.
+namespace pico {
+inline bool enumerate(std::string* port) {
+    for (const auto& d : glob_paths("/sys/bus/usb/devices/*")) {
+        if (trim_sysfs(read_file(d + "/idVendor")) != "0ce9") continue;
+        *port = basename_of(d);
+        return true;
+    }
+    return false;
+}
+}  // namespace pico
+
+#if MB_HAVE_PICOSCOPE
+// ---------------------------------------------------------------------------
+// PicoScope 5000-series USB oscilloscope (libps5000) as a telemetry probe.
+//
+// WHAT IT ADDS THAT NOTHING ELSE HERE CAN. Every other voltage instrument on
+// this rig is slow by construction: the INA228s run AVG=64, ~67 ms per
+// conversion, and the comparator behind the latched undervoltage detector sees
+// that *average*, so an excursion shorter than ~67 ms is smoothed away before
+// it can be detected at all. The 2026-12-04 Axelera failure turned on exactly
+// that blind spot — an 88 ms `Link down` with no sub-spec trip recorded, and no
+// way to tell a fast dip from no dip. This probe streams at 1 MS/s and
+// publishes the MIN and MAX actually seen inside each 1 Hz tick, so a
+// microsecond excursion survives into the CSV.
+//
+// IT PUBLISHES EXCURSIONS, NOT VOLTS, AND THE HARDWARE FORCES THAT. This family
+// is 8-bit and ps5000SetChannel() has no analogue offset (that arrived with the
+// 5000A/FlexRes parts), so a DC-coupled 3.3 V rail must sit on the +-5 V range:
+// ~39 mV per real LSB, against the ~100 mV questions this rig asks. AC-coupled
+// on +-200 mV it is ~1.6 mV. So channels are AC-coupled by default and these
+// values are signed excursions about the rail's own average; absolute volts keep
+// coming from the INA228 at 16 bits. Combining the two is an analysis step with
+// two error budgets in it — never do it in a probe. config/picoscope.conf
+// carries the wiring and the rest of the argument.
+//
+// IT MUST NOT CARRY A COLOUR ALIAS, however tempting it is to fold it onto the
+// card whose rail it measures. flatten()'s emit() REWRITES the label of any
+// probe with an alias to "<Card> INA228<suffix>" — one name per family — so
+// three metrics per channel would collapse into a single duplicated CSV column.
+// Same restriction that keeps the RA6M5's thermocouple on its board probe. The
+// rail is named in the label, from the config, instead.
+//
+// THE DEVICE CLAIM IS EXCLUSIVE, so capture is a switch and defaults to off.
+// ps5000OpenUnit() takes the scope for this process alone: holding it open at
+// launch would silently stop Pico's own GUI from ever seeing the instrument —
+// the same class of conflict as Hailo's DVM_ALREADY_IN_USE and MemryX's local
+// lock. Metrics are therefore declared at discovery from the config file
+// WITHOUT opening anything (the lists are fixed for the process lifetime, so a
+// column cannot appear later) and read as gaps until capture is switched on.
+// ---------------------------------------------------------------------------
+class PicoScopeProbe : public DeviceProbe {
+public:
+    const char* name() const override { return "PicoScope"; }
+
+    bool discover() {
+        std::string port;
+        if (!pico::enumerate(&port)) return false;
+        bdf_ = "usb " + port;
+
+        auto cfg = rails::load_scope_map();
+        if (cfg.empty()) {
+            // Present but unmapped: say so with the line to add, exactly as the
+            // RA6M5 board probe does for an unmapped shunt. No metrics, because
+            // nothing here knows which rail either input is clipped to, and a
+            // channel logged under a guessed rail name is worse than no column.
+            note_ = "connected but unmapped — add `<serial>.A = <RAIL>, ac, 200mV` "
+                    "to config/picoscope.conf";
+            return false;
+        }
+        if (cfg.size() > 1)
+            note_ = "picoscope.conf describes " + std::to_string(cfg.size()) +
+                    " instruments; using the first (" + cfg.front().serial + ")";
+        const scope::Spec spec = cfg.front();
+
+        for (int c = 0; c < 2; ++c) {
+            if (!spec.ch[c].set) continue;
+            const std::string& l = spec.ch[c].label;
+            ripple_metrics_.push_back({std::string(name()) + " " + l + " MIN", "V"});
+            ripple_metrics_.push_back({std::string(name()) + " " + l + " MAX", "V"});
+            ripple_metrics_.push_back({std::string(name()) + " " + l + " PP", "V"});
+            chan_[n_chan_++] = c;
+        }
+        if (!n_chan_) {
+            note_ = "picoscope.conf names no channels for " + spec.serial;
+            return false;
+        }
+        ripple_values_.assign(ripple_metrics_.size(), kNaN);
+
+        scope_ = std::make_unique<scope::Scope>(spec);
+        scope_->start();
+        if (note_.empty())
+            note_ = std::to_string(n_chan_) + " channel(s) mapped (" + spec.serial +
+                    "), capture off — Telemetry -> PicoScope -> Capture";
+        return true;
+    }
+
+    void poll() override {
+        if (!scope_) return;
+        scope::Extremes e[2];
+        scope_->take(e);
+        for (int i = 0; i < n_chan_; ++i) {
+            const scope::Extremes& x = e[chan_[i]];
+            ripple_values_[i * 3 + 0] = x.vmin;
+            ripple_values_[i * 3 + 1] = x.vmax;
+            ripple_values_[i * 3 + 2] =
+                (std::isnan(x.vmin) || std::isnan(x.vmax)) ? kNaN : x.vmax - x.vmin;
+        }
+        std::string n = scope_->note();
+        // A clipped channel is reported loudly: the published number then
+        // understates the real excursion, so every figure derived from it is a
+        // lower bound and the reader has to know.
+        for (int i = 0; i < n_chan_; ++i)
+            if (e[chan_[i]].overflow)
+                n += (n.empty() ? "" : "; ") + std::string("channel ") +
+                     char('A' + chan_[i]) +
+                     " OVERFLOWED its range — widen it in picoscope.conf, the "
+                     "reading is a lower bound";
+        note_ = n;
+    }
+
+    void set_capture(bool on) override {
+        if (scope_) scope_->set_capture(on);
+    }
+    bool capturing() const override { return scope_ && scope_->capturing(); }
+    void request_block(const std::string& path, unsigned samples) override {
+        if (scope_) scope_->request_block(path, samples);
+    }
+    void set_trigger(int ch, double v, bool below, double us) override {
+        if (scope_) scope_->set_trigger(ch, v, below, us);
+    }
+    bool trigger(int& ch, double& v, bool& below, double& us) const override {
+        return scope_ && scope_->trigger(ch, v, below, us);
+    }
+    unsigned block_generation() const override {
+        return scope_ ? scope_->block_generation() : 0;
+    }
+
+private:
+    std::unique_ptr<scope::Scope> scope_;
+    int chan_[2] = {0, 0};   // metric-triplet index -> channel 0/1
+    int n_chan_ = 0;
+};
+#endif  // MB_HAVE_PICOSCOPE
+
 void Probes::discover(std::vector<std::string>* notes) {
     auto try_add = [&](std::unique_ptr<DeviceProbe> p, bool ok) {
         if (ok) {
@@ -2460,6 +2837,19 @@ void Probes::discover(std::vector<std::string>* notes) {
             try_add(std::move(p), ok);
         }
     }
+#if MB_HAVE_PICOSCOPE
+    // APPENDED LAST, deliberately. Discovery order fixes the telemetry legend
+    // order and the CSV column order, so adding an instrument at the end leaves
+    // every existing column where it was — the same reason Logger appends the
+    // airflow, fan and ctl families after everything else. It also costs
+    // nothing here: the scope is the only contributor to the ripple family, so
+    // its position in the order cannot group it with anything.
+    {
+        auto p = std::make_unique<PicoScopeProbe>();
+        const bool ok = p->discover();
+        try_add(std::move(p), ok);
+    }
+#endif
 
     flatten();
 }
@@ -2523,6 +2913,7 @@ void Probes::flatten() {
     airflow_metrics_.clear();
     fan_metrics_.clear();
     ctl_metrics_.clear();
+    ripple_metrics_.clear();
     auto stamp = [](MetricInfo& m, size_t k, DeviceProbe* d) {
         m.device = static_cast<int>(k);
         m.device_name = d->name();
@@ -2580,6 +2971,10 @@ void Probes::flatten() {
     emit(dev_order_, &DeviceProbe::airflow_metrics, " AIRFLOW", airflow_metrics_);
     emit(dev_order_, &DeviceProbe::fan_metrics, " FAN", fan_metrics_);
     emit(dev_order_, &DeviceProbe::ctl_metrics, " CTL", ctl_metrics_);
+    // The scope probe carries no colour alias — it must not, or emit() would
+    // rewrite all three of a channel's labels to one name and collide in the
+    // CSV — so the suffix here is never applied, like airflow's.
+    emit(dev_order_, &DeviceProbe::ripple_metrics, " RIPPLE", ripple_metrics_);
 
     // Frequency follows plain discovery order — there is no INA228-style
     // folding to do, since a clock always belongs to the card reporting it.
@@ -2601,6 +2996,7 @@ void Probes::flatten() {
     airflow_values_.assign(airflow_metrics_.size(), kNaN);
     fan_values_.assign(fan_metrics_.size(), kNaN);
     ctl_values_.assign(ctl_metrics_.size(), kNaN);
+    ripple_values_.assign(ripple_metrics_.size(), kNaN);
 }
 
 bool Probes::has_fan_control() const {
@@ -2638,8 +3034,58 @@ FanControlStatus Probes::fan_control_status() const {
     return {};
 }
 
-void Probes::set_busy(bool busy) {
-    g_device_busy.store(busy, std::memory_order_relaxed);
+bool Probes::has_scope() const {
+    for (const auto& d : devices_)
+        if (!d->ripple_metrics().empty()) return true;
+    return false;
+}
+
+void Probes::set_scope_capture(bool on) {
+    for (auto& d : devices_) d->set_capture(on);
+}
+
+// One block capture -- a real waveform at the instrument's fastest timebase,
+// as opposed to the per-tick min/max the streaming path publishes. The scope
+// thread performs it and resumes streaming afterwards; this only records the
+// wish, so it is safe from the GTK tick.
+void Probes::request_scope_block(const std::string& path, unsigned samples) {
+    for (auto& d : devices_) d->request_block(path, samples);
+}
+
+void Probes::set_scope_trigger(int ch, double volts, bool below, double us) {
+    for (auto& d : devices_) d->set_trigger(ch, volts, below, us);
+}
+
+std::string Probes::shunt_diagnostic() const {
+    std::string out;
+    for (auto& d : devices_) {
+        const std::string s = d->diagnose();
+        if (!s.empty()) out += s;
+    }
+    return out;
+}
+
+std::string Probes::scope_note() const {
+    for (auto& d : devices_)
+        if (std::string(d->name()) == "PicoScope") return d->note();
+    return {};
+}
+
+bool Probes::scope_trigger(int& ch, double& volts, bool& below, double& us) const {
+    for (auto& d : devices_) if (d->trigger(ch, volts, below, us)) return true;
+    return false;
+}
+
+unsigned Probes::scope_block_generation() const {
+    for (const auto& d : devices_)
+        if (unsigned g = d->block_generation()) return g;
+    return 0;
+}
+
+bool Probes::scope_capturing() const {
+    for (const auto& d : devices_)
+        if (d->capturing()) return true;
+    return false;
 }
 
 void Probes::poll() {
@@ -2680,6 +3126,7 @@ void Probes::poll() {
     fill(dev_order_, &DeviceProbe::airflow_values, airflow_values_);
     fill(dev_order_, &DeviceProbe::fan_values, fan_values_);
     fill(dev_order_, &DeviceProbe::ctl_values, ctl_values_);
+    fill(dev_order_, &DeviceProbe::ripple_values, ripple_values_);
     size_t fi = 0;
     for (auto& d : devices_)
         for (double v : d->freq_values()) freq_values_[fi++] = v;
