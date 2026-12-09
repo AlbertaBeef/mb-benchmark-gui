@@ -8,8 +8,9 @@ Guidance for Claude Code when working in this repository.
 edge-AI NPUs — it links each vendor's runtime and drives inference itself, then
 charts the achieved frame rate alongside the power it cost.
 
-Five backends: four M.2 cards (Hailo-8, MemryX MX3, DeepX M1, Axelera Metis) and
-one **SoC-integrated** NPU (the Qualcomm Hexagon NSP on a Dragonwing IQ-9075).
+Six backends: five M.2 cards (Hailo-8, MemryX MX3, DeepX M1, Axelera Metis,
+EdgeCortix SAKURA-II) and one **SoC-integrated** NPU (the Qualcomm Hexagon NSP
+on a Dragonwing IQ-9075).
 Every one is optional and auto-detected, and it builds on **x86_64 and aarch64**
 — see **Host specifics**, which describes two quite different machines.
 
@@ -84,6 +85,15 @@ working directory. Put any future config file here and resolve it the same way.
   purpose; don't reintroduce it. Verify which file is actually read with
   `strace -f -e trace=openat ./build/mb-benchmark 2>&1 | grep ina228` — cheaper
   than guessing, since a wrong-but-present fallback gives identical labels.
+- **`config/picoscope.conf`** — which voltage rail each PicoScope input is
+  clipped to, plus that channel's coupling and range. Same search order as
+  `ina228.conf` (`$MB_PICOSCOPE_CONFIG` → repo `config/` → `~/.config/…`), keys
+  `<serial>.A` / `<serial>.B`. The serial says *which instrument the file
+  describes* and does **not** select one: ps5000 has no open-by-serial call, so
+  the probe opens the only unit it finds and then compares, noting a mismatch
+  rather than labelling another scope's inputs with these rails. The file
+  carries the wiring diagram and the 8-bit argument; read it before changing a
+  range.
 
 ## Models tree and downloading
 
@@ -180,7 +190,9 @@ Three layers, cleanly separated. Keep it that way.
     The legend and checkbox rows track a separate `col` counter so hiding a
     card leaves no gap in the row.
 - **`Catalog.{h,cpp}`** — pure data, no GTK. The `Accel` enum
-  (**Axelera/DeepX/Hailo/MemryX/Qualcomm — alphabetical since 2026-10-31**,
+  (**Axelera/DeepX/Hailo/MemryX/Qualcomm/Sakura — alphabetical since
+  2026-10-31; Sakura appended 2026-12-09, which kept that order only because S
+  follows Q**,
   and the order fixes every graph's series order)
   plus an INI reader for `config/models.conf`. **Append to that enum, never
   insert** — `accel_index()`/`accel_at()` are raw casts, so a card's position is
@@ -221,7 +233,7 @@ Three layers, cleanly separated. Keep it that way.
   "leave the device alone", except `perf_mode`, which deliberately states
   `burst` rather than inheriting whatever the governor is doing. Adding a knob
   is a field plus a `configure()` override, not a signature change everywhere.
-- **`bench_<backend>.cpp`** — one `BenchRunner` per SDK (all five now), each
+- **`bench_<backend>.cpp`** — one `BenchRunner` per SDK (all six now), each
   behind `MB_HAVE_<BACKEND>` and added to the target only when CMake found that
   SDK. Each takes an `ApiMode` and implements both sync and async — see
   **API modes** below. `bench_runners.cpp` holds the single `make_runner()`
@@ -873,9 +885,14 @@ Three layers, cleanly separated. Keep it that way.
     1.8 no longer needs the RISC-V toolchain at load, and it is the quickest
     way to tell two model directories apart on disk.
   - **`metis-dkms` must be ≥ 1.6.2** ("no earlier driver is accepted"). This
-    host is still on **1.5.5**, so *nothing Axelera runs on hardware right
-    now*. Note apt offers 1.7.15, newer than the 1.6.2 the 1.8.0 compatibility
-    matrix names — pin the matrix version.
+    host runs exactly **1.6.2**, held (`dpkg -l` shows `hi`), with firmware
+    v1.8.0 flashed. **An earlier version of this entry said 1.5.5 and that
+    "nothing Axelera runs on hardware right now" — both stale**; the card has
+    since run 30-minute soaks at 1662 fps. Check `dpkg -l | grep metis-dkms`
+    rather than trusting a version written down here. Note apt now offers
+    **1.7.16**, newer than the 1.6.2 the 1.8.0 compatibility matrix names — pin
+    the matrix version. (The 1.9.0 notes and its matrix disagree with each other
+    here, saying 1.7.15 and 1.7.16; same rule, prefer the matrix.)
 
   **CMake trap, paid for once.** The configure globs `/opt/axelera/runtime-*`
   and takes the newest, but `find_library` **caches** its result: with 1.8
@@ -989,9 +1006,12 @@ Three layers, cleanly separated. Keep it that way.
   to make a mixed-card run safe. Not settable from `--automation` yet.
 
 - **Graph order is System Voltage, System Current, System Power, Accelerator
-  Voltage, Accelerator Current, Accelerator Power, Accumulated Energy,
-  Temperature, Frequency, Airflow, Frame Rate, Efficiency, Energy.** Airflow
-  exists only with an RA6M5 board carrying an FS3000. Each triplet reads
+  Voltage, PicoScope, Accelerator Current, Accelerator Power, Accumulated
+  Energy, Temperature, Frequency, Airflow, Frame Rate, Efficiency, Energy.**
+  Airflow exists only with an RA6M5 board carrying an FS3000, and the
+  PicoScope section only with a scope. It sits directly under Accelerator
+  Voltage because it answers what that trace structurally cannot at 1 Hz — how
+  far the rail moved *inside* the second. Each triplet reads
   voltage -> current -> power, because the meter measures V and I and *derives*
   W; board total first, then the per-card breakdown inside it. The telemetry graphs
   lead because they are live with no run in progress.
@@ -1076,9 +1096,10 @@ Three layers, cleanly separated. Keep it that way.
 
 ## Telemetry families (Probes)
 
-`Probes` publishes **twelve** flat metric families — temperature, power,
+`Probes` publishes **thirteen** flat metric families — temperature, power,
 frequency, energy, charge, voltage, current, the system voltage / current /
-power of an inline supply meter, airflow and fan (RA6M5 board) — each with an aligned value
+power of an inline supply meter, airflow and fan (RA6M5 board), and rail ripple
+(PicoScope) — each with an aligned value
 vector refreshed by `poll()`. Frequency alone follows plain discovery order,
 because a clock always belongs to the card reporting it and there is nothing to
 fold; the other six use `alias_device_order()` and the INA228 fold.
@@ -1195,8 +1216,9 @@ dropped one line at a time, and is the better long-term fix.
 
 **`configure()` pulses `RSTACC`** (CONFIG bit 14, written then cleared — it is an
 ordinary R/W bit and stays latched otherwise) so a session's energy series starts
-at zero. Like the Axelera collector level this is a *device-state* write another
-client would see; kept because nothing else on either host touches these
+at zero. This is a *device-state* write another client would see — since
+2026-12-05 the only one left in either project, the Axelera collector level
+having gone; kept because nothing else on either host touches these
 accumulators, and a series starting from an arbitrary carried-over value would be
 unreadable.
 
@@ -1210,7 +1232,9 @@ power, which the Power graph already shows directly. **The value is the CSV
 column**, where differencing two rows gives exact interval energy. Don't "fix" the
 graph for looking boring.
 
-**All four M.2 cards** report a core clock, each from a different place. The
+**All four of the original M.2 cards** report a core clock, each from a
+different place. The SAKURA-II does not: its clock is settable through the BMC
+but has **no readback**, so it contributes no Frequency series. The
 Qualcomm NSP does **not** — its probe is passive thermal only, so the Frequency
 graph is empty on a Qualcomm-only host:
 
@@ -1228,8 +1252,8 @@ cases from grepping headers rather than calling the API. Don't repeat it:
   `neural_network_core_clock_rate` and contains neither word in a greppable
   form. `get_throttling_state()` and `current_temperature_throttling_level`
   exist too, if a throttling indicator is ever wanted.
-- **Axelera** — the collector log has temperatures but no clock, which looks
-  conclusive. `axr_read_device_configuration()` exposes `clock_profile`,
+- **Axelera** — the collector log had temperatures but no clock, which looked
+  conclusive. (That log is no longer read at all; see the temperature section.) `axr_read_device_configuration()` exposes `clock_profile`,
   `min/max/valid_clock_frequencies`, `freq_downscaling`, `sw/hw_throttling`; and
   `axcmd` has `--clock-all-actual`, `--get-ck-profile`, `--set-ck-profile`.
 
@@ -1243,8 +1267,156 @@ single-model benchmark only `aicore0` ramps to 800 MHz — `aicore1..3` stay at
 being asked for 4 sub-devices. That is a large part of the ~18%-of-vendor
 ResNet-50 result, and it is a *core utilisation* problem, not the
 stream-parallelism story originally assumed. Verified safe: polling `axcmd`
-during a run does not disturb the benchmark. The probe is otherwise passive —
-its one write is the collector level, once (see `tools/`).
+during a run does not disturb the benchmark. **The probe is now entirely
+passive** — its one write, the collector level, went with the ring on
+2026-12-05.
+
+**THE AXELERA HAS ONE TEMPERATURE PATH. THE COLLECTOR RING WAS DROPPED
+2026-12-05**, at the user's decision — "unreliable, suspicious" — from **both**
+this app and `mb-powermon-gui`. Neither runs `triton_trace` any more.
+
+| columns | source | resolution | detail | status |
+| --- | --- | --- | --- | --- |
+| `_BRD0` | `axcmd --board-temp`, I²C 0x48 behind the board controller | **0.0625 °C** | one board sensor | the only path |
+| ~~`_SYS` `_AI0..3`~~ | ~~the `triton_trace` collector log ring~~ | ~~1 °C~~ | ~~per aicore~~ | **removed** |
+
+**This reverses what this file said until 2026-12-05** — "do not 'fix' it by
+dropping either series" — so the reasons are kept in full, in the probe's own
+header comment in both projects, to stop the per-aicore detail buying it back:
+
+- **It froze silently.** Measured over
+  `docs/data/axelera-deepx-memryx-soak-cooldown-20261203.csv` — 85 minutes, a
+  full 30-minute ResNet-50 load cycle plus a 54-minute cooldown, 5 084 rows —
+  each of the five ring columns holds **exactly one distinct value**
+  (45 / 45 / 44 / 46 / 46) while every other sensor in that file moves 30–50 °C
+  and the card's own clocks go 50 → 800 → 50 MHz. Frozen since ~14:08 *across
+  an app restart*. Zero variance where variance is certain is not a reading,
+  and the frozen state looks perfectly plausible.
+- **Reading it was not passive.** The ring is empty at the firmware's default
+  log level, so the probe raised that level — a *global* device-state write,
+  and the only one any probe here made. Its trigger was "firmware present but
+  no `core_temps`", which fires the instant a benchmark's
+  `axr_device_connect()` finishes uploading firmware: the worst moment to open
+  a second handle on this card. 2026-09-20 the write landed one second after an
+  upload and the link went down. That was worked around with `set_busy()`,
+  never fixed.
+- **`triton_trace` is a second client on a card with a wedge history.**
+  2026-12-05 a `triton_trace` process threw a kernel WARNING (`path_noexec`,
+  `fs/exec.c:118`, via mmap) **977 ms before a `Link down`** that killed the
+  card — in a run where this probe had correctly declined to touch the
+  collector, so that process was not ours. Not a demonstrated cause, and it is
+  not recorded as one; reason enough not to spawn one every second for a
+  reading that is frozen half the time.
+
+**`set_busy()` IS GONE with it.** It existed solely to keep that write away
+from a firmware upload, and `Probes` is now what its own header always claimed:
+pure readers, no device-state writes anywhere. `MainWindow::on_tick` no longer
+calls it. A gate with nothing behind it would only invite a new write to hide
+there. (`ControlPanel::set_busy()` is unrelated — UI state — and stays.)
+
+**Old logs keep plotting, deliberately.** `<bdf>_SYS` and `<bdf>_AI0..3` stop
+being written, but `csv-to-html-plot.py` still parses them — same rule as the
+pre-2026-09-03 bare `_INA228` spelling. Do not remove them from `_METRIC_RE`.
+Note the startup note's temperature count for this card drops from 6 to 1, so
+`identify_devices()` sees a different number in new logs than in old ones; both
+are self-consistent because the note is written into the file it describes.
+
+**`tools/axelera-temps.sh` and `axelera-temps.service` are deleted.** Their
+whole job was raising the collector level for the headless case. The unit had
+never actually been installed on this host (`systemctl is-enabled` →
+`not-found`), so nothing needed disabling — check that before assuming the same
+elsewhere.
+
+**What replaced the version-mismatch note.** The retired peek scraped
+`Actual="…" Expected="…"` off `triton_trace`'s stderr and reported a card in
+bootloader. `axcmd` prints no such banner, so the note is now *derived from
+which read succeeded*: the board controller answers in any firmware state while
+`--clock-all-actual` needs app firmware, so **temperature but no clocks is the
+bootloader state**. Verified on a wedged card 2026-12-05 — `--board-temp`
+returned 42.25 °C while the clock command answered
+`CMD_GET_CLOCK_SIZE (id 0x1f6) returned an error code`.
+
+`_BRD0` is live and was confirmed so by its own quantisation: 0.0625 °C/LSB
+(50.75 = 812/16), and on an idle fanless card it dithers one LSB and creeps
+— 50.81 → 50.87 → 50.94 → 51.00 over minutes. **A single sample sitting still is
+not evidence it is frozen**; that mistake was made here first, and what settled
+it was reading the LSB rather than taking more samples.
+
+Three implementation notes, each of which has a wrong way that compiles:
+- **One command per `axcmd` invocation.** `--clock-all-actual --board-temp`
+  runs the clock command and **drops the temperature one silently**, rc = 0 —
+  and reversing the argv order changes nothing, the dispatch order is internal.
+  So the clock poll and the temperature poll are two processes; merging them to
+  save a fork would quietly cost the temperature. Same class of silent
+  misconfiguration as the `;` property separator.
+- **`libaxldev.h` has the proper C entry point and we deliberately do not use
+  it.** `axl_dev_get_board_ctrl_sensor_temp(axl_dev*, axl_sensor_data*,
+  axl_sensor_iter*)` is exported from `libaxldev.so` (opcode
+  `CMD_BOARD_CTRL_SENSOR_TEMP` = 705). Calling it means this probe holding an
+  `axl_dev` handle — **a second opener on a card with a wedge history** — where
+  the shell-out is the same control-plane read the clock poll already makes
+  safely every tick.
+- **Sensors are enumerated once at discovery, and a failed probe still declares
+  `BRD0`.** The metric list is fixed for the process lifetime, so the column
+  cannot appear later; the board controller answers in any app-firmware state,
+  so an empty read is a transient and must not cost the column for the session.
+  This board carries one sensor; the code does not assume that. A host with no
+  `axcmd` at all still gets the column, NaN, and a note saying why.
+
+**Do not reach for an SDK upgrade to bring the ring back.** Voyager **1.9.0
+changes nothing about temperature** — verified by diffing the 1.9.0 debs against the
+installed 1.8.0, not from the notes: `AXR_API_VERSION` 3.2 → 3.3 adds only
+`axr_device_l2_size()`, `axcmd`'s option set is identical, `AxeleraDevice.hpp`'s
+temperature surface is identical (throttling thresholds only, no read), and
+`axmonitor`'s proto goes 1.3 → 1.6 with `AxeDeviceMonTemp` /
+`AxeDeviceMonBoardTemp` unchanged. It moves the *wrong way*: 1.9.0 drops
+`AXELERA_SLOG_LEVEL` to **`err` by default** because the old default "resulted
+in limited throughput in some pipelines" — and `err` is exactly the level the
+ring path has to raise. 1.9.0 is also a coordinated three-part upgrade
+(userspace + `metis-dkms` 1.7.16 + device firmware 1.9.0 must match; `CMD_HW_GEN`
+is deleted from its `device_commands.h`, HDIF context-area ABI 1.0), so it costs
+a DKMS rebuild and a firmware re-flash; the one upside is that the `.axm` format
+is **unchanged**, so unlike 1.7 → 1.8 it forces no artifact re-fetch.
+
+**This card's board controller is `board_bringup` v1.4** (board `BOARD_ORTLES`
+rev `v.01`), and parts of its command set are unimplemented.
+**`--bc-board-phase` (cmd 707) times out and desyncs the board-controller
+channel** — the next `--board-temp` after it failed with
+`CMD_BOARD_CTRL_SENSOR_TEMP (id 0x2c1) returned an error code` before
+recovering on its own. **Do not send that command
+to this board.** The card was verified healthy throughout (0 DMA errors, 0 link
+drops, `All checks passed`). **`--flashstatus` (`CMD_GET_FLASH_STATUS`, 0x195)
+also errors**, which is the live example of the partial command set.
+
+**An earlier version of this entry said `--flashver` errors here. It does not**
+(re-checked 2026-12-05 with the 1.8.0 tool): it returns `Flash version: 1.3.2
+(c927bf2)`. Check a command against the board before recording it as missing —
+`--flashstatus` is the one that actually fails.
+
+**THE CARD CARRIES SPI FLASH, AND IT HOLDS ONLY THE BOOTLOADER.** `--flashver`
+reports **1.3.2**, the same version `--fwver` reports as `v1.3.2+bl1-stage0`,
+while the *application* firmware the runtime uploads is 1.8.0. So the 3.8 MB ELF
+goes into DDR over PCIe at every `axr_device_connect()`, and that upload is what
+the `fwtrace: detached for firmware reload` lines mark.
+
+**The runtime would skip that upload if the card already ran a matching
+version** — `libaxruntime.so` carries both branches, `Firmware version matches:`
+against `Loading firmware version:`, and `libaxldev.so` has a
+`Europa generation detected, skipping firmware load` path for newer silicon. So
+flashing 1.8.0 and booting from it (`--flashload`, `--flashactivate`,
+`--cold-boot 2`; secure boot reads `unsecure`, so nothing blocks it) would in
+principle remove the per-connect upload altogether.
+
+**It has not been tried, and there are three reasons to be slow about it.** The
+flash command set on this controller is demonstrably incomplete —
+`--flashstatus` fails — and writing flash through a controller that cannot
+report its own flash state is how a card that still boots stops booting.
+`--fwload` is already documented below as leaving this card unable to run
+inference, which is the same
+class of host-side firmware write. And `/opt/axelera/runtime-1.8.0-1` contains
+no stage0 or runtime ELF to flash — only the path string
+`/bin/start_axelera_runtime_stage0.bin` — so the image would have to come from
+Axelera along with their word that `--flashload` is safe on `BOARD_ORTLES v.01`.
 
 **MemryX's clock is DVFS-managed** and it is the one that visibly moves: 300 MHz
 idle, 600 MHz (its configured target) under load. A low idle reading is *not*
@@ -1957,6 +2129,189 @@ Host side, in `Probes.cpp` — things that are deliberate:
 - Two INA228s mapped to the **same** card (an FT232H and an RA6M5) would emit
   duplicate CSV column names. Not guarded; don't map both.
 
+### The PicoScope rail-ripple probe (2026-12-04)
+
+A **PicoScope 5204** (serial `UJE47/9`) on `libps5000`, streaming at **1 MS/s**
+and publishing the signed MIN and MAX excursion seen *inside* each 1 Hz tick,
+plus their difference, per channel. `config/picoscope.conf` says which rail each
+input is on.
+
+**IT EXISTS BECAUSE EVERY OTHER VOLTAGE INSTRUMENT HERE IS STRUCTURALLY BLIND TO
+A TRANSIENT.** The INA228s run `AVG=64`, ~67 ms per conversion, and the
+comparator behind the latched undervoltage detector sees that **average** — so
+an excursion shorter than ~67 ms is smoothed away before it can be detected at
+all. The 2026-12-04 Axelera failure turned on exactly that blind spot: an 88 ms
+`Link down`, no sub-spec trip recorded, and no way to tell a fast dip from no
+dip. Polling the INA228 harder cannot answer it; this can.
+
+**`libps5000`, NOT `libps5000a`.** The 5203/5204 are the original 5000 series;
+the 5000A/B/D "FlexRes" parts are a *different API*. Link the wrong one and the
+scope enumerates perfectly and never opens. CMake searches `/opt/picoscope`
+because Pico ships no `.pc` file.
+
+**IT PUBLISHES EXCURSIONS, NOT VOLTS, AND THE HARDWARE FORCES THAT.** This
+family is 8-bit and `ps5000SetChannel()` has **no analogue offset** (that
+arrived with the 5000A parts), so a DC-coupled 3.3 V rail must sit on the ±5 V
+range: ~39 mV per real LSB, against the ~100 mV questions this rig asks.
+AC-coupled on ±200 mV it is 1.5625 mV — and that figure is verified, not
+computed: with the probes unconnected the two channels read 1.57 and 3.15 mV
+peak-to-peak, i.e. exactly one and two LSB. So channels are AC-coupled by
+default and these values are signed excursions about the rail's own average.
+**Absolute volts stay with the INA228 at 16 bits; combining the two is an
+analysis step with two error budgets in it, never a probe's job.**
+
+**Logged in VOLTS, drawn in mV.** Scaled ×1000 at `push()` only, exactly as the
+Airflow graph scales rpm and duty — so every voltage column in the CSV stays in
+one unit and can be differenced against `_INA228_VBUS` without converting,
+while the plot shows millivolt numbers instead of a column of `0.00`.
+
+**Capture is a switch, it is spelled `Capture` and not `Enabled`, and it defaults
+to OFF.** `ps5000OpenUnit()` claims the instrument for one process, so holding
+it open at launch would silently stop Pico's own GUI from ever seeing the scope
+— the same class of conflict as Hailo's `DVM_ALREADY_IN_USE` and MemryX's local
+lock. **Verified both ways on hardware:** with capture off a second program
+opens the scope and reads `variant 5204`; with capture on it gets `0x3` and
+`handle -1`. The word matters because in the Telemetry section `Enabled` already
+means a pure *view filter* that hides traces and drops nothing — a fourth switch
+using that word for a hardware action would be the confusion that forced the two
+rival "Accelerators" checkbox sets to be merged in 2026-09-18. It sits with the
+Fan rows, which are the other controls there that act.
+
+Five implementation points, each with a wrong way that compiles:
+- **`ps5000Api.h` and `libftdi1/ftdi.h` CANNOT SHARE A TRANSLATION UNIT.** Both
+  declare an unscoped global `NONE` — `enum ftdi_parity_type { NONE=0, … }`
+  against the scope's threshold direction `NONE = RISING` — so whichever is
+  second fails to compile. That is why the scope lives in **`src/scope_pico.cpp`
+  behind the pimpl in `src/scope_pico.h`**, and why that header must never
+  include the SDK. `Probes.cpp` needs libftdi1 for the shunts, so it can never
+  include `ps5000Api.h`. The header is SDK-free on purpose, so `picoscope.conf`
+  still parses on a host with no Pico SDK.
+- **The metrics are declared at discovery WITHOUT opening the device**, from the
+  config file and a pure-sysfs scan for vendor `0ce9` (the same technique as
+  `accel_present()`'s PCI scan). The lists are fixed for the process lifetime —
+  `Logger` writes its header once — so a column cannot appear when the switch is
+  flicked. Capture-off reads as **gaps**, exactly the rule `BRD0` follows.
+- **It must NOT carry a `color_alias`**, however tempting it is to fold it onto
+  the card whose rail it measures. `flatten()`'s `emit()` *rewrites* the label of
+  any aliased probe to `<Card> INA228<suffix>` — one name per family — so three
+  metrics per channel would collapse into a single duplicated CSV column. Same
+  restriction that keeps the RA6M5's thermocouple on its board probe.
+- **Both the max and min buffers must be registered** (`ps5000SetDataBuffers`,
+  plural). That is what selects aggregate mode; with a single buffer the
+  downsample ratio **decimates** instead, and a decimated stream cannot see a
+  transient at all — it would defeat the entire point while appearing to work.
+- **Every ps5000 call is on the probe's own thread, never the GTK one.** The
+  toggle records a wish and the thread performs the open or close. Measured:
+  `ps5000OpenUnit()` took ~3 s, which on the main loop is a visible freeze — and
+  this app's whole freeze history is blocking calls there. A refused claim is
+  **one note and no retry**; flicking the switch off and on is the retry.
+
+**A clipped channel is published and shouted about, not dropped.** Overflow
+means the true excursion exceeds the range, so the number understates it — but
+it is a real lower bound, and a gap would hide that something large happened,
+which is the opposite of useful. The note names the channel and says to widen
+the range in `picoscope.conf`.
+
+**The row aggregate is the MINIMUM**, like the voltage graph's and for the same
+reason: a supply problem is the deepest excursion, and a mean or a max hides
+exactly the sample that matters.
+
+**`tools/csv-to-html-plot.py` needs a SEPARATE pattern for these**, not another
+alternative in `_METRIC_RE`. The rail name is free text from the config, so it
+cannot be enumerated like the PMD2's rails, and `_METRIC_RE`'s non-greedy device
+capture would eat it — `usb 5-2_AXCARD_MIN` would split as device
+`usb 5-2_AXCARD` + metric `MIN` and invent a phantom device per rail.
+`_RIPPLE_RE` captures the rail deliberately and is tried **after** `_METRIC_RE`,
+so the specific list keeps first refusal. Verified 0 → 6 ripple series with every
+other count unchanged and no warnings.
+
+**THE TRIGGERED BLOCK CAPTURE EXISTS NOW** (2026-12-05, qualified 12-06), and
+with it `Logger` is no longer the only file-writing code in the app —
+`do_block()` writes a waveform CSV plus a `.meta` sidecar beside the session
+log. That was a deliberate decision, not a tidy-up: per-second min/max says
+"something dipped in that second" and never gives the shape or the timing.
+
+**A PLAIN EDGE DOES NOT WORK ON THIS RAIL. Both forms were tried and both
+failed**, and the second failure is the instructive one:
+- `CHA rising 3.45 V` (12-05) **never fired** — the event is a *fall*. The
+  capture completed in its own length plus 44 ms, which is untriggered timing,
+  so `t = 0` was arming plus the pre-trigger by construction and not an edge.
+- A falling edge is no better. The front end is 8 bit at **39.3701 mV per
+  code**, and isolated **single-sample** excursions reach **2.9528 V** in
+  otherwise quiet rail. Depth cannot separate the event from that; **duration
+  can**.
+
+So the trigger is **pulse-width qualified**, which `ps5000SetSimpleTrigger`
+cannot express — `do_block()` takes the long-form path
+(`SetTriggerChannelProperties` + `Conditions` + `Directions` +
+`SetPulseWidthQualifier`, `PW_TYPE_GREATER_THAN`) whenever a dwell is set, and
+`SetSimpleTrigger` only when it is not. Four things in that path are
+load-bearing:
+- **The dwell is converted to SAMPLES, so it can only be computed after the
+  timebase is chosen.** The arming block therefore sits below the timebase
+  search, not above it, and the completion note reports both units because
+  they diverge the moment `block_ns` changes.
+- **The channel condition stays `CONDITION_DONT_CARE`** and the qualifier is
+  the whole condition. Setting both ANDs the channel's instantaneous level in,
+  so the trigger fires only where the signal is *still* past the threshold
+  when the width completes — true for this waveform, but an accident of it.
+- **One code of hysteresis** (`COUNTS_PER_CODE` = 256 driver counts). Without
+  it the comparator chatters on the rail's own dither and the qualifier
+  measures the dither rather than the excursion.
+- **Disarming must clear the qualifier too.** `SetSimpleTrigger(enable = 0)`
+  does not, and a stale qualifier holds the next block off forever.
+
+**The threshold is measured, not chosen.** Over the 4.5917 s hand-driven
+capture of 2026-12-06 — the first recording of the event, and the report's
+starting point:
+
+| threshold | dwell in the event | longest anywhere else |
+| --- | ---: | ---: |
+| CHB < 3.20 V | 582.2 µs | 0.62 µs |
+| CHB < 3.18 V | 300.1 µs | 0.21 µs |
+| **CHB < 3.16 V** | **300.1 µs** | **0.21 µs — one sample** |
+| CHB < 3.14 V | 14.8 µs | 0.21 µs |
+
+**`CHB below 3.16 V held > 10 µs`**, a **1429×** separation. It is the lowest
+threshold that still dwells over 100 µs while every run elsewhere is a single
+sample, and it sits **29.0 mV below the 3.1890 V dither floor**, so the noise
+never reaches it and the dwell is a second line of defence rather than the
+only one. **Do not pick this by argmax**: on ratio alone CHA 3.24 V scores
+1575× and is wrong, because that threshold sits *inside* CHA's dither.
+
+**`block_trigger` carries all of it, and the direction word chooses the
+SHAPE** — `below`/`above` arm the qualifier and take the dwell;
+`falling`/`rising` arm a plain edge and ignore it. Not interchangeable, so a
+dwell given with `falling` is ignored rather than silently changing the shape:
+
+    block_trigger = <CHA|CHB> <above|below|rising|falling> <volts> [dwell us] [pre %] [wait s]
+
+**Channel, level and dwell are settable live from Telemetry → Trigger.** The
+row is seeded from the config at startup and **must not emit while seeding**
+(`scope_trig_sync_`), or the widget defaults overwrite the configuration the
+probe already holds — the same rule the Fan row follows for the board's
+reported duty. A change takes effect on the **next** block; one already
+waiting is left alone, because re-arming mid-wait would discard a window the
+user is waiting on. The spec is snapshotted under the probe's own mutex at the
+top of `do_block()`, so a change cannot land between the threshold and the
+qualifier. **The direction is shown and not editable there** — it selects the
+shape, and a combo offering all four would let the dwell spin go dead with no
+explanation.
+
+**The derived trigger time is the other half of what this bought.** The driver
+never reports when the trigger fired, so `do_block()` stamps `IsReady` going
+true and subtracts the post-trigger length. The error is **one-sided** — 0 to
+3 ms late, never early (the 2 ms poll plus one `IsReady` round trip) — and the
+note says so rather than claiming `±3 ms`. That is what put `Link down` on a
+sample index (+1.967519 s, sample 47,523,734 of 67,108,864) instead of inside
+a one-second bracket.
+
+**The note is also written to `<capture>.csv.meta`, fsynced.** On 2026-12-05
+the 20:19 window note never reached the CSV: Capture was switched off while
+the block was still writing and `close()`'s note overwrote it before the 1 Hz
+tick sampled it. A trigger time that can be lost that way is not worth
+deriving.
+
 ## API modes (Sync / Async)
 
 **The mode is per card, chosen on that card's row — not once for the whole run.**
@@ -1966,8 +2321,10 @@ mode argument and each `Worker` uses its own item's. A run may therefore mix
 modes, which is legitimate but is **not** a like-for-like comparison — the status
 line says "Mixed API modes" when enabled cards disagree.
 
-The five SDKs are not symmetric. Verified 2026-08-04 against installed headers
-**and** `nm -D` on the shipped libraries, not assumed:
+The SDKs are not symmetric. Verified 2026-08-04 against installed headers
+**and** `nm -D` on the shipped libraries, not assumed (SAKURA-II added
+2026-12-09 — `MeraRuntime::Run()` / `RunAsync()`; see its own section for why
+async is the slower mode there):
 
 | | Sync | Async |
 | --- | --- | --- |
@@ -1976,10 +2333,14 @@ The five SDKs are not symmetric. Verified 2026-08-04 against installed headers
 | MemryX | **`MxAcclMT::run()`** | `MxAccl::connect_stream()` |
 | Axelera | `axr_run_model_instance()` | **1.8 only, and internal** — `axr_run_async_model_instance()` |
 | Qualcomm | `QnnGraph_execute()` | **none exists** |
+| Sakura | `MeraRuntime::Run()` | `RunAsync()` → `RunHandle` — **native but 2.7-4x SLOWER**, one run in flight |
 
-`accel_has_both_api_modes()` drives the UI: Hailo, DeepX, MemryX **and now
-Axelera** get radios; **Qualcomm alone** gets a static line from
-`accel_sole_api_mode_note()`.
+`accel_has_both_api_modes()` drives the UI: Hailo, DeepX, MemryX, Axelera **and
+Sakura** get radios; **Qualcomm alone** gets a static line from
+`accel_sole_api_mode_note()`. Sakura's radios are offered on the Axelera
+precedent — the entry point is genuinely the vendor's — but its default is
+**Sync** and `api_mode_note()` carries the measured penalty, because a mode
+that is "supported" otherwise reads as the faster one.
 
 **The starting mode is per card, from `accel_default_api_mode()`.** Async on
 the four cards where it is the faster path; **Sync on Axelera**, because its
@@ -2719,6 +3080,367 @@ which does have one and will not warn.
   engine's existing cap already bites at submission. **Qualcomm's pacer is
   compile-verified only** — it has not been run on the IQ-9075.
 
+## The EdgeCortix SAKURA-II (2026-12-09)
+
+A **sixth card**, M.2, added the day Developer Zone access arrived. Everything
+about it differs from the other five in the same way: **EdgeCortix ships
+recipes, not binaries.**
+
+**`Accel::Sakura` was APPENDED and that happened to keep the alphabetical
+order** — S follows Q, so the enum reads `Axelera, DeepX, Hailo, MemryX,
+Qualcomm, Sakura` and `kAccelCount` went 5 → 6. That was luck, not licence:
+the "append, never insert" rule still stands, and an insert is still a
+whole-project change.
+
+**There is NO model zoo.** `mera-exporter` offers **83 recipes** (YOLOv5/8/10/
+11/26, YOLOX, DETR, RetinaFace, ResNet-50, EfficientNet-Lite, DINOv3, Depth
+Anything V2, ViTPose+, NAFNet, several VLMs) plus arbitrary HuggingFace models,
+and every one fetches source weights to be compiled **here**. So every
+`[model:*]` entry is `sakura.source = local`, `Fetcher` never touches them, and
+there is no base URL for `models.conf` to point at. Of the eight models in this
+catalog only **three** have a recipe — `resnet50`, `yolov8s`, `yolov8m`; OSNet,
+ArcFace and the three SCRFDs have none (InsightFace / torchreid upstreams).
+
+**An artifact is a DIRECTORY, like Axelera's** — a MERA project tree. That had
+to be added to `refresh_presence()`'s `exists` lambda or the deployment reads
+"(pending)" forever while sitting on disk, with nothing to show why.
+
+**`mera.plan` is NOT where the vendor's own example looks.** `cpp_runtime`
+opens `<deploy_dir>/mera.plan`; deploy.py puts it at
+`build/<target>/compilation/mera.plan` and declares that in the deployment's
+own manifest, `project.mdp`. `bench_sakura.cpp` reads the manifest, so an
+InterpreterHw or Simulator deployment resolves too.
+
+### The C++ runtime is real, and it is plain C++17
+
+`mera_runtime.h`, `rt.h`, `run_handle.h` + `libmera2_runtime.so` /
+`libmera2_plan_io.so`. **Pure standard library** — the asio/spdlog/OpenCV in
+the vendor's `cpp_runtime/CMakeLists.txt` are the *example's* dependencies, not
+the runtime's, so don't copy it. No C++20/23 features.
+
+MERA ships **no system install**: the `.so`s live in the MERA venv's
+site-packages and the headers only in the developer package's examples tree.
+`SAKURA_DIR` is therefore the `mera_package` root, not an `/opt` prefix, and
+`$MB_SAKURA_DIR` overrides. The MERA libs carry their own RPATH to their
+siblings, so they resolve without help.
+
+### THE OPENMP CAP IS THE WHOLE BALLGAME
+
+MERA's host-side ops are OpenMP and its default thread count is the core count.
+**On this 128-core host, unconstrained costs 71 %.** Measured 2026-12-09 at
+800 MHz, 1000 frames, fps:
+
+| OMP | ResNet-50 | YOLOv8s |
+| ---: | ---: | ---: |
+| 4 | **788.6** | 126.4 |
+| 8 | 788.3 | 139.1 |
+| **16** | **786.6** | **146.7** |
+| 24 | 752.7 | **149.2** |
+| 64 | 697.7 | 148.8 |
+| 128 (unset) | **227.3** | — |
+
+**16 is within 2 % of both models' best.** ResNet-50 is 4 subgraphs with almost
+no host work and is flat then degrades; YOLOv8s is 26 subgraphs with 0.28 ms of
+reorder+ops per frame and scales. **The vendor's `measure.py` caps itself at
+`min(4, cores)`**, which is right for ResNet-50 and costs YOLOv8s 15 % — and
+that cap, copied uncritically, is what made our runner look 20 % slower than
+their tool until the sweep above was run.
+
+**`setenv` CANNOT fix it, and that is the point.** `libmera2_runtime.so` is
+LINKED, not dlopened, so `libgomp` initialises before `main()` and reads
+`OMP_NUM_THREADS` exactly once. Setting it in `prepare_backend_environment()`
+moves ResNet-50 from 260 to only ~324 fps instead of 789. The fix is
+`omp_set_num_threads()` via `dlsym(RTLD_DEFAULT, …)` — no `-fopenmp`
+dependency, since libgomp is already in the process; if the lookup ever fails
+it degrades to a no-op, a slow benchmark rather than a broken one. Checked
+against the env var on both models, three runs each: identical to 0.1 %, so the
+per-thread-ICV worry does not bite here.
+
+**It is PROCESS-WIDE**, so it caps any other backend using OpenMP. Not verified
+against the other five cards. An explicit `OMP_NUM_THREADS` always wins.
+
+### Async is native and WORSE
+
+`MeraRuntime::RunAsync()` returns a `RunHandle` with Wait/WaitFor/Ready — a
+genuine vendor entry point, so it is offered on the Axelera precedent. But the
+header states **only one run may be in flight per MeraRuntime** and a second
+submission throws, so it is a thread hop around a serialised device, not a
+pipeline. Measured: sync **788.7 / 788.4 / 788.2** against async **295.7 /
+197.8** — 2.7-4x slower *and* erratic. Default is Sync; `api_mode_note()`
+carries the penalty. **Depth is meaningless on this card** and its spin is
+greyed; the real knob is the core clock.
+
+### The clock is a knob, and the card boots at 800 MHz
+
+`bmc frequency -f <50|100|200|400|600|700|800|850|900>`. **There is no
+readback** — set-only, so a log cannot say what clock a run used unless the
+plan does. Measured ResNet-50, 1000 frames:
+
+| MHz | Simple | fps | Performance | fps |
+| ---: | ---: | ---: | ---: | ---: |
+| 200 | 5.23 ms | 191 | 3.41 ms | 293 |
+| 400 | 2.76 ms | 363 | 1.89 ms | 528 |
+| 600 | 1.99 ms | 502 | 1.45 ms | 691 |
+| 800 | 1.65 ms | 605 | 1.28 ms | 782 |
+| 900 | 1.55 ms | 647 | **1.22 ms** | **819** |
+
+**4.5x of clock buys 2.8x of throughput** — memory-bound above ~600 MHz, which
+fits the LPDDR4X-bandwidth emphasis in the marketing. The card boots at **800**;
+`bmc frequency` with no `-f` defaults to **200**, so a careless invocation
+silently costs 3x. **Setting the clock is a device-state write and `Probes`
+does not do it** — the probe reads telemetry only.
+
+### Compile with Performance scheduling, not the default Simple
+
+`--build_cfg "{'scheduler_config': {'mode': 'Performance',
+'main_scheduling_iterations': 1000}}"`. Measured at a matched 800 MHz:
+ResNet-50 **1.29x** (1.65 → 1.28 ms), YOLOv8s **1.37x** (6.83 → 5.00 ms). It
+costs ~19 min of compile against ~20 s, which is why it is not the vendor
+default — but a benchmark artifact is compiled once and measured many times.
+
+**NEVER MEASURE WHILE A COMPILE RUNS.** The scheduler saturates the host: a
+YOLOv8s reading taken while a background Performance compile was finishing came
+out 138.8 fps against 146.5 — a 5 % error that looked exactly like a real
+configuration difference and was chased as one.
+
+### Telemetry: the only M.2 card that measures its own rail
+
+The BMC is a **Renesas R7FA4M3AF2CB (Cortex-M33, RA4M3)** — the same Renesas RA
+family as the probe board — reporting `V_P3V3, I_P3V3, TEMP, T_SAK, W_P3V3`.
+**That part number is the card identifying itself, not a datasheet claim**: it
+appears in **zero files** in the vendor package and comes from `bmc cpuinfo`,
+which answers `cpuId: 0x410fd214, Cortex-M33, rev 0, patch 4` /
+`processor: R7FA4M3AF2CB, 1 MB flash, -40 to +85C, FBGA 64 Pins` /
+`pll: HOCO in 16 MHz, CPU freq 66.666 MHz`. Quote the command with the part.
+So this card needs **no INA228 shunt**: `power_for_device("Sakura")` returns a
+real number and its fps/W and mJ/frame are genuine. `boardName S2M2`, variant
+`S16NFN`; `DDR0 8 GB, DDR1 8 GB` confirms the **16 GB single-device** part
+(60 TOPS INT8 / 30 TFLOPS BF16; the dual-device card is 120).
+
+**THERE IS A DOCUMENTED USB SIDEBAND TO THE BMC, AND WE ARE NOT USING IT.**
+Said plainly because an earlier version of this entry claimed the opposite
+("not a sideband") on the strength of an `strace` — which showed only what the
+`bmc` *tool* does, not what the hardware offers. The **M.2 Module Datasheet**
+lists, as a BMC feature, *"As per M.2 specification the edge fingers provide
+USB access to the BMC for monitoring and control"*, and the **PCIe Card User
+Manual** §8.3 documents the equivalent on that form factor as a **USB-C serial
+console, 115200-N-8-1, local echo on, implicit CR** — with its own command set
+(`cfg`, `info`). Most M.2 sockets do not wire the USB pins, which is presumably
+why that path is unavailable here, but **the telemetry path could in principle
+be made independent of the PCIe link**, exactly like the RA6M5 probe board.
+Worth knowing before concluding that shared transport is inherent.
+
+**WHAT WE DO USE IS THE PCIe LINK, AND THE RUNTIME USES THE SAME NODE.** No
+vendor document describes this path — it is `strace` plus `strings`,
+2026-12-09. `bmc` opens
+**`/dev/sakura_pcie_0_0`** (kernel module `pcie_sakura`) and issues **41 ioctls
+per one-shot sample** — 34 of `_IOC(_IOC_NONE, 0xf0, 0x1)`, 6 of `0xf0, 0x2`.
+`libdna-ip-runtime-sakura2c.so` carries the string **`/dev/sakura_pcie_*_0`**,
+i.e. the *inference runtime opens the same node pattern*, so as we drive it
+telemetry and the workload are two clients of one transport. There is still no
+host-visible **sensor** bus: the RA part is the only thing that sees the rail,
+whichever way you reach it.
+
+**They are register reads, NOT a mailbox** — an earlier version of this entry
+said mailbox, which was a guess at the mechanism from the ioctl pattern alone.
+The tool's own error strings are `ioctl read reg failed w/err [%d]` /
+`ioctl write reg failed`, so it is a register-access interface. The ioctl
+numbers are not decoded anywhere available here; 41 per sample is counted, not
+explained.
+
+**It is an MCU with its own firmware and its own lifecycle, not an ammeter.**
+`bmcinfo` reports `bmcRevision 2.0.3`, built Aug 18 2025, and an `upTime` that
+**leads the host's** — 45 757 s against `/proc/uptime`'s 45 604 on 2026-12-09,
+i.e. it came up **153 s before the kernel**, at slot power rather than with the
+driver. The same MCU is the card's whole control plane: `frequency`, `reset`,
+`xlog`, `cpuinfo`, `boardinfo`, `bmcinfo`, `version` (tool `1.0.0-20261111.0130`).
+That is why the clock has no readback: `bmc frequency` is a *command* to the
+RA part and the tool offers no query. **The ~2 Hz refresh is measured and NOT
+attributed** — the README documents `-t` down to 50 ms and 200 samples there
+yield 21 distinct values, but whether the limit is the MCU's sampling loop or
+the sensor's conversion time is unknown. (`isPrimary: 0` on this single-device
+card is unexplained; `lssakura`'s note that a dual-chip card shows two indices
+is the only nearby hint, and it is not an explanation.)
+
+**EVERY FIGURE IN THIS SECTION IS MEASURED HERE; the provenance of each claim
+is worth keeping straight, because one of them contradicted a document nobody
+had read.** `tools/README.md` in the vendor package *already states* that
+`TEMP` is "Temperature of the board" and `T_SAK` "Temperature of the SAKURA-II
+chip", and its own example output shows them differing (60 vs 61) — so the
+"identical in every sample" note that stood here was refuted by the vendor's
+README before it was refuted by 223 samples. **Read `tools/README.md` before
+characterising this card's telemetry.** What is genuinely ours: the V·I
+identity, the 2 Hz refresh, the power creep, the plateau figures, the transport
+above. What is documented: the five field meanings, the `-t` 50-1000 ms range,
+the `-f` default of 200, and the ordering warning.
+
+**ONE-SHOT PER POLL, AND THE VENDOR WARNING IS ABOUT ORDERING, NOT SESSION
+LENGTH — read it before paraphrasing it.** `tools/README.md` says, twice,
+verbatim: *"Please start inference before starting telemetry. Initializing
+telemetry first may block the card and result in a 'Have not enough available
+Sakura Card' runtime error."* So the documented hazard is **telemetry claiming
+the card before the runtime can**, and the named symptom is a card-allocation
+failure. An earlier version of this entry read it as a warning against
+long-lived sessions; it is not — the README's own worked example is
+`./bmc telemetry -i 20 -t 200 > telem.log`, i.e. a 20-iteration session, offered
+as the normal way to capture during a test.
+
+**One-shot is therefore OUR discipline, and it is cheap, so keep it.** It
+sidesteps the ordering question entirely: a process that exits cannot be holding
+the card when a load starts, and the GUI cannot control which of its six workers
+reaches `load()` first. Verified rather than assumed: polling `-i 1` once a
+second from *before* a model load, through the load and a 1000-frame run,
+captured 40 samples and the benchmark measured **788.8 fps against 788.5
+unpolled**. A persistent `-i N` stream is the same second-opener shape that
+removed the Axelera collector ring, and it holds the device across exactly the
+moment the README warns about — but note the README does not forbid it.
+
+**THE BMC IS THE CARD'S POWER AND PROTECTION CONTROLLER, NOT AN INSTRUMENT
+BOLTED ON — and it owns a thermal shutdown we had no figure for.** Both
+datasheets list its function identically: *"Power sequencing, configuration,
+and reset / Voltage, current, and temperature monitoring / Protection
+shut-down / SPI Interface to SAKURA-II device"*. So the rail reading is a
+by-product of the part that sequences the rails, and the SPI link is how it
+reaches the accelerator. **The PCIe Card User Manual's `cfg` output names the
+limits** — `BMC max temp 96 C`, **`Sakura max temp 100 C`**, `Board max temp
+85 C` — which is the first throttle-or-shutdown boundary available for this
+card, and it is a **shutdown** rather than a documented throttle. Our hottest
+measured `T_SAK` is ~61 °C, so there is wide margin, but a thermal study of
+this card now has a number to aim at. The same output documents the defaults
+we had measured indirectly: `PLL Freq MHz = 800`, and `vCore (mV) = 550`,
+`pMode`, `PCIe Lane Setting` as *alterable* items.
+
+**THE ORDERING REQUIREMENT IS A DOCUMENTED PROCEDURE, not only a warning
+note.** The **MERA Installation and User Manual** spells it out: *"Step 1:
+Perform contiguous inference using the MERA software stack… Step 2: Once the
+demo under test is running, run the bmc measurement application on the same
+machine"*, recommending **two terminals**. So the vendor's intended shape is
+inference-then-telemetry, with telemetry as the later client. Our one-shot
+poll satisfies it continuously rather than once, which is the better fit for a
+GUI that cannot control worker start order — but cite the manual's procedure,
+not a paraphrase.
+
+**`W = V × I` IS DOCUMENTED, not just measured.** The BMC console's own `info`
+output prints `P3.3V: 3.386V, 1.73A = 5.87W` — the vendor shows it as
+arithmetic, with the `=`. Our 4 µW agreement over 200 samples is a
+confirmation, not a discovery.
+
+**A TELEMETRY SESSION DOES NOT CLAIM THE CARD — tested 2026-12-09, and the
+result is a NEGATIVE one that removes a mechanism I had asserted.** `lssakura`
+has a claim model and shows it (`Index | Status | PCI Bus Address | PID`), so
+"telemetry holds the device" was a plausible reading of the ordering warning.
+It is not what happens: running the README's own example shape
+(`bmc telemetry -i 12 -t 1000`) and polling `lssakura` during and after it
+reads **`0 | available | 0000:c1:00.0 | -`** both times — no PID, never
+claimed. So the mechanism behind "may block the card" is **still unexplained**,
+and the one-shot rule rests on cost (it is free) rather than on a known
+hazard. The configuration that would settle it — telemetry started first, then
+a model load — is deliberately **not** tested, because the documented penalty
+is a card that will not load and the remedy is `bmc reset`.
+
+**THE DRIVER AND THE PCI ID ARE BOTH CONFIRMED FROM THE MODULE ITSELF.**
+`modinfo pcie_sakura`: version **1.7.0**, "Sakura PCIe Target Driver", author
+Edgecortix, licence GPL v2, DKMS-built into `/lib/modules/<k>/updates/dkms/`,
+and it **loads firmware** — `firmware: edgecortix/sakura2_init.bin`. Its alias
+table is what makes `1fdc:0001` a *confirmed* id rather than one inferred from
+which slot a card went into: `pci:v00001FDCd00000001sv*sd*bc*sc*i*`, **plus a
+second id `v000017CDd00000001`** the same driver claims. Note `dkms status`
+does **not** list it, so a DKMS-built module here is not necessarily a
+registered one — check `modinfo`, not `dkms status`.
+
+**THE 7 W IDLE FLOOR MAY BE ADDRESSABLE, AND THIS IS THE ONE UNTESTED LEAD
+WORTH TAKING — but check the driver gate first.** `tools/standby` toggles the
+card between "standby mode (one compute unit enabled at 50 MHz)" and "normal
+mode (all compute units enabled at 800 MHz)" — `./standby on|off|status|version
+[device_id]`. The MERA manual says its purpose is exactly ours: *"Putting an
+idle card into standby reduces power consumption, which helps low-power designs
+stay within their power-supply constraints."* **It also says it "requires MERA
+driver 2.5.0 or newer", and `modinfo pcie_sakura` here reports 1.7.0** — the two
+version series may not be comparable (this is MERA 2.8.0), so resolve that
+before reading a failure as a hardware limit. Since idle is
+two thirds of this card's energy per frame, a standby idle would change its
+efficiency story more than any compile flag. **Not measured.** Two warnings
+from the vendor's own README before trying it: *"Never run workloads while the
+card is in standby; switch to `off` before launching any job"*, and if mode
+switching misbehaves the documented remedy is a **host reboot**. So it is a
+real experiment with a real cost, not a knob to add to a runner.
+
+**IDLE IS TWO THIRDS OF LOADED POWER, AND THAT DOMINATES EVERY EFFICIENCY
+FIGURE THIS CARD PRODUCES.** Measured 2026-12-09 at 800 MHz, 15 s runs,
+250 ms sampling, plateau not mean (see the creep note below):
+
+| model | fps | idle | loaded | dynamic | fps/W total | fps/W dynamic |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ResNet-50 | 783.5 | 7.03 | **10.54** | 3.51 | **74.3** | 223.5 |
+| YOLOv8s | 200.3 | 7.04 | 10.41 | 3.37 | **19.2** | 59.5 |
+| SCRFD-10G | 100.3 | 7.08 | 9.59 | 2.51 | **10.5** | 39.9 |
+
+So fps/W differs by **3x** depending on which you quote. **Quote total, and
+say so.** A 7 W floor on a 10 W part is the headline number about this card's
+efficiency, not a footnote: at ResNet-50 two thirds of the energy per frame
+buys nothing. The dynamic span across a 3.3x range of per-frame work is only
+2.51–3.51 W, so the card's draw is set far more by being powered than by what
+it is asked to do — the same shape as the Hailo-8's dataflow fabric, where
+model identity rather than frame rate sets the wattage.
+
+Current at load is **3.04–3.36 A** on the 3.3 V rail, and the card's own
+`V_P3V3` reads **3.167 V idle, dipping to 3.125 V** at 3.42 A — i.e. the rail
+is already ~130 mV low at the module and sags a further 44 mV under load.
+That is the same distribution drop the INA228 investigation measured on the
+other slots, seen here by the card itself and with no shunt in the path.
+
+**`TEMP` AND `T_SAK` ARE TWO SENSORS — the "identical in every sample" note
+here was WRONG, and it was wrong because the first look was a handful of
+samples on a cold card.** Re-measured 2026-12-09 over 223 samples (idle plus
+three loaded runs): they are **equal in 142 and differ by ±1 °C in 81**, and
+a 200-sample idle block read **60 against 59 in 0/200 equal**. So neither is
+a duplicate of the other, and the "a column that never differs is the shape
+the frozen Axelera ring had" worry does not apply. `T_SAK` is the one that
+moves first under load.
+
+**The BMC refreshes at ~2 Hz, so do not poll faster.** 200 samples at
+`-t 50` yield **21 distinct values** (≈500 ms per update); at `-t 250`
+consecutive rows still repeat 3–4 deep. The GUI's 1 Hz tick is comfortably
+under it, but any faster sampling buys duplicates and extra device opens for
+nothing.
+
+**`W_P3V3` IS NOT AN INDEPENDENT MEASUREMENT — it is exactly `V_P3V3 ×
+I_P3V3`** (max `|V·I − W|` over 200 samples = **4 µW**). So the card measures
+two quantities, not three, and a disagreement between them is impossible by
+construction — unlike the INA228, whose POWER register is a separate
+conversion and is what makes `VBUS × CURRENT ≈ POWER` a real cross-check.
+Quantisation: 1 mV and 1 mA.
+
+**LOADED POWER CREEPS, so a short run under-reports it.** ResNet-50 at
+800 MHz, 250 ms sampling: 7.04 W idle → **9.73 W** at load onset → **10.56 W**
+after 15 s, monotone, which is leakage as the die warms. An earlier note here
+recorded 9.15 W loaded / 2.0 W dynamic from a shorter sample; the settled
+figures are **10.54 W total and 3.51 W dynamic**. Quote the plateau and say
+how long the run was.
+
+**New CSV columns** `<bdf>_{POWER,TEMP,T_SAK,V3V3,I3V3}`. **The bare `POWER`
+spelling was missing from `_METRIC_RE` entirely** — the bare alternative is
+`POW`, and with the `$` anchor the card's watts matched nothing and were
+*silently skipped*. `T_SAK` carries an underscore so, like `CTL_*`, it must
+precede the bare alternatives or the non-greedy device capture splits it into
+`<bdf>_T` + `SAK`. Colour is `accent::sand()`, the last unused brand accent,
+ported byte-identical to `mb-powermon-gui`.
+
+### Where it actually lands
+
+ResNet-50 **786 fps**, last of six. YOLOv8s **200 fps**, *second* — ahead of
+DeepX (148) and Axelera (131), behind only Hailo (490). Utilisation is
+**10.7 %** and **9.5 %** of the 60 TOPS nameplate respectively.
+
+**TWO CAVEATS BEFORE QUOTING EITHER.** The ResNet-50 artifact is the
+pre-quantized INT8 TFLite from `ailia-models-tflite` and its **v1-vs-v1.5
+variant is not established** — the same ±6 % trap that makes the Hailo row
+suspect and pushed MemryX's to an impossible 105 %. And the YOLO artifacts are
+**not the same topology as the other cards'**: EdgeCortix's exporter rewrites
+**SiLU → HardSwish**, and they were built with `-f false` to skip the COCO128
+fine-tune, so they are stock pretrained weights calibrated on 6 images — fine
+for throughput, **not accuracy-validated**.
+
 ## Measurement choices (don't quietly change these)
 
 The runners deliberately keep host work out of the timed loop, so the number is
@@ -3252,62 +3974,54 @@ carry that spelling and must keep plotting. `_INA228_CHARGE` is parsed and delib
   discriminator is that **MemryX reports power and DeepX does not**. That pair
   is easy to get backwards and doing so silently swaps two cards' colours.
 
-`axelera-temps.sh` + `axelera-temps.service` are now only for the **headless**
-case. In the GUI both gates clear themselves:
+**`axelera-temps.sh` and `axelera-temps.service` are DELETED (2026-12-05)**
+along with the collector ring they existed to enable — see the temperature
+section above. What follows is kept because two of its lessons outlived the
+script, and because the firmware-load one is about a command that still exists.
 
-- **App firmware** — the runtime loads it on the first `axr_device_connect()`,
-  i.e. the first Axelera benchmark. Nothing else may load it; see the
-  firmware-load note below.
-- **Collector level** — `AxeleraProbe::read_temps()` raises it to
-  `inf:collector` once, on seeing firmware present but no `core_temps`. The flag
-  resets when it next sees a version mismatch, so a reboot or a `modprobe -r
-  metis` re-arms it. `$MB_AXELERA_NO_COLLECTOR=1` opts out.
+The single gate that remains is **app firmware**: the runtime loads it on the
+first `axr_device_connect()`, i.e. the first Axelera benchmark, and nothing
+else may load it. Until then the card sits in bootloader and
+`axcmd --clock-all-actual` fails while `--board-temp` still answers — which is
+now how the probe names that state. `$MB_AXELERA_NO_COLLECTOR` is gone with the
+write it disabled.
 
-  **NEVER while a benchmark is running** (2026-09-20). That write is an `axcmd`
-  shell-out — a *second process opening the card* — and its trigger, "firmware
-  present but no core_temps", fires the instant `axr_device_connect()` finishes
-  uploading firmware. Observed: the write landed one second after the upload,
-  `Link down` followed within that second, and the card fell back to
-  bootloader with a DMA error — a power cycle. **The evidence is timing, not
-  proof.** It was first read as "two firmware reloads inside that second =
-  two openers", but a single clean connect also logs *two*
-  `fwtrace: detached for firmware reload` lines (seen 2026-09-20 12:46 and
-  2026-09-21 09:20, both healthy runs), so the double reload is normal and
-  does not identify a second opener. The gate is kept because a second process
-  opening the card mid-load is never desirable, not because it is proven to
-  have caused that wedge. So
-  `Probes::set_busy(bool)` is set from `MainWindow::on_tick` **before**
-  `poll()`, from `engine_.active() || engine_.stopping()` (stopping counts:
-  a worker can still be inside a vendor SDK call), and the probe skips the
-  write with `collector not enabled while a benchmark is running`. It retries
-  once the run ends — `collector_set_` stays false. The sibling has no engine
-  and no collector write, so `set_busy()` is a no-op there by construction.
+**The write that is gone, and why it is not coming back** (2026-09-20). Raising
+the log level was an `axcmd` shell-out — a *second process opening the card* —
+and its trigger, "firmware present but no `core_temps`", fired the instant
+`axr_device_connect()` finished uploading firmware. Observed: the write landed
+one second after the upload, `Link down` followed within that second, and the
+card fell back to bootloader with a DMA error — a power cycle. **The evidence
+was timing, not proof.** It was first read as "two firmware reloads inside that
+second = two openers", but a single clean connect also logs *two*
+`fwtrace: detached for firmware reload` lines (seen 2026-09-20 12:46 and
+2026-09-21 09:20, both healthy runs), so the double reload is normal and does
+not identify a second opener. It was gated behind `Probes::set_busy()` rather
+than removed; dropping the ring removed both.
 
-  **The tools are globbed NEWEST-first, and were not.** `glob()` returns
-  sorted, so `.front()` picked `/opt/axelera/runtime-1.7.0-1/bin/axcmd` on a
-  host where 1.8 sits beside it — a 1.7 tool against the 1.8 firmware the
-  runtime had just loaded, which the app itself logged as
-  `device firmware v1.8.0 vs tool v1.7.0` and we read past. `.back()` now, the
-  same rule CMake already follows for `AXR_LIB`. **Ported to the sibling**;
-  that half applies to both, the `set_busy()` half does not.
+**The tools are globbed NEWEST-first, and were not.** `glob()` returns
+sorted, so `.front()` picked `/opt/axelera/runtime-1.7.0-1/bin/axcmd` on a
+host where 1.8 sits beside it — a 1.7 tool against the 1.8 firmware the
+runtime had just loaded, which the app itself logged as
+`device firmware v1.8.0 vs tool v1.7.0` and we read past. `.back()` now, the
+same rule CMake already follows for `AXR_LIB`. **In both projects.**
 
-**This reverses an earlier decision, deliberately.** The probe used to stay
-passive because the collector level is *global* device state — another client
-sharing the card gets the busier log ring too. That reasoning is still true; it
-lost to "temperatures never work after a boot", which was the actual outcome
-every single boot. The code comment carries the trade so it does not read as a
-forgotten rule.
+**An earlier version of this file argued the opposite** — that the probe should
+stop being passive, because "temperatures never work after a boot" was the
+practical outcome of leaving the collector to a script. That trade is now moot:
+the reading it bought was frozen (see above), and `axcmd --board-temp` needs no
+enabling at all. Passive wins on both counts.
 
 Note what the probe still will **not** do: load firmware. That is the one thing
 that must stay with the runtime.
 
-Two things in that script are load-bearing:
+Two things the deleted script taught, both still load-bearing:
 - **Never pipe into `grep -q` under `set -o pipefail`.** grep exits at the first
   match, the producer takes SIGPIPE, and the pipeline reports failure — so a
   match reads as "no match". This silently skipped the firmware load. Capture to
-  a variable, then match.
-- **The firmware-load branch is gone, and must not come back.** The script used
-  to run `axcmd --fwload` on a card it found in bootloader. Measured repeatedly
+  a variable, then match. Applies to any shell in this tree.
+- **NEVER RUN `axcmd --fwload`.** The script did, on a card it found in
+  bootloader. Measured repeatedly
   on 2026-08-07: firmware uploaded that way leaves the card unable to run
   inference — the *second* frame fails with
 
@@ -3335,16 +4049,17 @@ Two things in that script are load-bearing:
   script by hand. **Do not re-litigate this from a single reload event in the
   journal; check who invoked it.**
 
-**The unit runs `/usr/local/sbin/axelera-temps.sh`, not the repo copy, and that
-matters here.** This checkout lives on `/media/abbeefepyc/Nauvoo` (`/dev/sda`),
-which is **not in fstab** — `udisksd` mounts it *on behalf of uid 1000* when the
-user logs into GNOME. Measured on one boot: boot 17:16:46, mount 17:17:30,
-`multi-user.target` 17:18:00. So the repo path simply does not exist for the
-first ~44 s of a boot and never exists on a headless one; an `ExecStart` into it
-would race the login or fail outright. The script references nothing in the repo
-(only `/opt/axelera` and `/dev/metis-*`), so it is installed out. Consequence:
-**editing `tools/axelera-temps.sh` does not change what boots** — re-run the
-`install` line in the unit's header.
+**NO SYSTEMD UNIT MAY `ExecStart` A PATH IN THIS CHECKOUT.** It lives on
+`/media/abbeefepyc/Nauvoo` (`/dev/sda`), which is **not in fstab** — `udisksd`
+mounts it *on behalf of uid 1000* when the user logs into GNOME. Measured on
+one boot: boot 17:16:46, mount 17:17:30, `multi-user.target` 17:18:00. So the
+repo path does not exist for the first ~44 s of a boot and never exists on a
+headless one; a unit pointing into it would race the login or fail outright.
+Install the script out, to `/usr/local/sbin`, and remember that editing the
+repo copy then does not change what boots.
+
+This is why the deleted `axelera-temps.service` ran
+`/usr/local/sbin/axelera-temps.sh`. Keep the rule; the unit is gone.
 
 ### Desktop entry
 
@@ -3703,7 +4418,7 @@ does a warm reboot. Only a full power-off.
 
 **Do not diagnose this as an app bug.** Three wrong turns were taken before the
 vendor pipeline was tried and failed identically:
-1. Blamed `axcmd --fwload` from `tools/axelera-temps.sh`. The per-boot journal
+1. Blamed `axcmd --fwload` from `tools/axelera-temps.sh` (since deleted). The per-boot journal
    shows the upload path was already failing ~6 hours before that script first
    ran.
 2. Blamed a `vmsi not available` / PCIe-BDF correlation. It fails at both `c2`
@@ -3775,8 +4490,7 @@ its configured **600**.
 **PCIe BDFs are not stable across reboots here** — the Axelera card was observed
 at `c6:00.0` and later `c2:00.0`, which also renames its device node
 (`/dev/metis-0:c6:0` → `/dev/metis-0:c2:0`). Never hardcode either: discover the
-node with a glob (`/dev/metis-*`), as `AxeleraProbe` and `tools/axelera-temps.sh`
-both do, and find BDFs by PCI vendor id.
+node with a glob (`/dev/metis-*`), as `AxeleraProbe` does, and find BDFs by PCI vendor id.
 
 **MemryX is not telemetry-only** — an earlier version of this file said so, and
 it was wrong. `mb-powermon-gui`'s note that the MemryX *power-telemetry* classes

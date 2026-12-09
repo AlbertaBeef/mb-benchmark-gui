@@ -192,6 +192,63 @@ def main(d):
         if not re.search(r"['\"]#%s[ '\"]" % re.escape(t), html):
             bad.append("table '#%s' is declared but nothing fills it" % t)
 
+    # 6b. EVERY css('x') NAMES A VARIABLE THE STYLESHEET DEFINES.  This is the
+    #     quietest failure of the lot: css() returns `var(--x)`, an undefined
+    #     custom property makes the attribute invalid, and SVG's default for
+    #     `stroke` is `none` -- so a marker line simply is not drawn, with no
+    #     error anywhere and a chart that still looks plausible.  Caught in
+    #     3v3_investigation, where css('ink') meant the `Link down` markers on
+    #     two charts were never on the page at all.
+    declared = set(re.findall(r'--([a-zA-Z0-9-]+)\s*:', html))
+    for v in sorted(set(re.findall(r"css\('([^']+)'\)", html))):
+        if v not in declared:
+            bad.append("css('%s') -> var(--%s), which the stylesheet never "
+                       "defines; the attribute is invalid and renders as "
+                       "nothing" % (v, v))
+
+    # 6c. EVERY TEMPLATE LITERAL IN THE SCRIPT IS CLOSED.
+    #     An unterminated one does not resolve to a missing reference or an
+    #     unbalanced tag -- it is a SYNTAX ERROR, so the entire <script> dies
+    #     and every section renders as em-dashes while every other check here
+    #     passes. Shipped exactly that way in 3v3_investigation on 2026-12-06,
+    #     when a `+ ` continuation was pasted inside an open backtick.
+    #
+    #     Scanned over the whole script rather than per line: these pages do
+    #     carry legitimate multi-line literals (a nested one inside a ${...}
+    #     in ra6m5-soft-sensor spans two lines), so a per-line parity rule
+    #     false-alarms on correct code. Interpolations are removed by BRACE
+    #     MATCHING, because they nest and a non-greedy regex splits them wrong.
+    def strip_interp(t):
+        out, i = [], 0
+        while i < len(t):
+            if t[i] == "\\":
+                i += 2; continue
+            if t.startswith("${", i):
+                d, i = 1, i + 2
+                while i < len(t) and d:
+                    if t[i] == "{": d += 1
+                    elif t[i] == "}": d -= 1
+                    i += 1
+                continue
+            out.append(t[i]); i += 1
+        return "".join(out)
+
+    for m in re.finditer(r"<script[^>]*>(.*?)</script>", html, re.S):
+        body = strip_interp(m.group(1))
+        depth, line = 0, 1 + html[:m.start()].count("\n")
+        opened = None
+        i = 0
+        while i < len(body):
+            c = body[i]
+            if c == "\n": line += 1
+            elif c == "`":
+                if depth: depth, opened = 0, None
+                else: depth, opened = 1, line
+            i += 1
+        if depth:
+            bad.append("template literal opened near line %d is never closed -- "
+                       "a syntax error that kills the whole script" % opened)
+
     # 7. tag balance
     for tag in ('section', 'table', 'tbody', 'thead', 'div', 'tr', 'script'):
         o = len(re.findall(r'<%s[ >]' % tag, html))
