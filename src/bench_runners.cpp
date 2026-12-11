@@ -25,6 +25,9 @@ std::unique_ptr<BenchRunner> make_qualcomm_runner(ApiMode mode);
 #ifdef MB_HAVE_SAKURA
 std::unique_ptr<BenchRunner> make_sakura_runner(ApiMode mode);
 #endif
+#ifdef MB_HAVE_AKIDA
+std::unique_ptr<BenchRunner> make_akida_runner(ApiMode mode);
+#endif
 #ifdef MB_HAVE_AXELERA
 void axelera_prepare_environment();
 #endif
@@ -157,6 +160,12 @@ bool api_mode_is_native(Accel a, ApiMode m) {
         // nevertheless buys no throughput.
         case Accel::Sakura:
             return true;
+        // Akida's public C++ API is Model::forward(), which blocks until the
+        // whole batch is back. The engine-level HardwareDevice::enqueue()/
+        // fetch() pair exists, but it is below the Model API (no mapping, no
+        // multi-pass handling) and not what BrainChip documents for inference.
+        case Accel::Akida:
+            return m == ApiMode::Sync;
     }
     return false;
 }
@@ -182,6 +191,8 @@ bool accel_has_both_api_modes(Accel a) {
             return false;
         case Accel::Sakura:
             return true;
+        case Accel::Akida:
+            return false;
     }
     return false;
 }
@@ -205,6 +216,7 @@ ApiMode accel_default_api_mode(Accel a) {
             return ApiMode::Async;
         case Accel::Axelera:
         case Accel::Sakura:
+        case Accel::Akida:
             return ApiMode::Sync;
     }
     return ApiMode::Async;
@@ -222,6 +234,8 @@ const char* accel_sole_api_mode_note(Accel a) {
             return "Sync only \u2014 QNN has no async graph-execute";
         case Accel::Sakura:
             return "";   // both offered; see api_mode_note()
+        case Accel::Akida:
+            return "Sync only \u2014 Model::forward() blocks per batch";
     }
     return "";
 }
@@ -274,6 +288,9 @@ std::unique_ptr<BenchRunner> make_runner(Accel a, ApiMode mode, std::string* err
 #endif
 #ifdef MB_HAVE_QUALCOMM
         case Accel::Qualcomm: return make_qualcomm_runner(mode);
+#endif
+#ifdef MB_HAVE_AKIDA
+        case Accel::Akida: return make_akida_runner(mode);
 #endif
 #ifdef MB_HAVE_SAKURA
         case Accel::Sakura:

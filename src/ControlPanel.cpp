@@ -69,6 +69,13 @@ const char* depth_tooltip(Accel a) {
                    "there is nothing for a depth to govern.\n\n"
                    "Greyed out always \u2014 the card's knob is its core clock "
                    "(50-900 MHz), set through the BMC, not frames in flight.";
+        case Accel::Akida:
+            return "Frames per forward() call: the batch handed to "
+                   "Model::forward(). Akida pipelines the frames of one batch "
+                   "through its NPs, so a batch of N retires N frames per call "
+                   "and the rate is counted that way.\n\n"
+                   "Always live: forward() is the only inference API, so the "
+                   "batch is this card's concurrency knob.";
     }
     return "";
 }

@@ -33,8 +33,11 @@
 // Sakura (2026-12-09) appends AND keeps the alphabetical order this enum has
 // had since 2026-10-31, because S follows Q; that is luck, not licence. An
 // insert is still a whole-project change -- see CLAUDE.md.
-enum class Accel { Axelera, DeepX, Hailo, MemryX, Qualcomm, Sakura };
-inline constexpr int kAccelCount = 6;
+// Akida (2026-12-09) is the first append that BREAKS the alphabetical order
+// (A belongs first). Appended anyway: moving every card's index to keep the
+// order cosmetic is exactly the whole-project change the rule above forbids.
+enum class Accel { Axelera, DeepX, Hailo, MemryX, Qualcomm, Sakura, Akida };
+inline constexpr int kAccelCount = 7;
 
 inline int accel_index(Accel a) { return static_cast<int>(a); }
 inline Accel accel_at(int i) { return static_cast<Accel>(i); }
@@ -135,7 +138,7 @@ struct BenchSubject {
     std::vector<BenchMember> members[kAccelCount];
     // True when every stage's artifact is on disk for that accelerator. A
     // subject that is configured but not yet downloaded shows as pending.
-    bool ready[kAccelCount] = {false, false, false, false, false};
+    bool ready[kAccelCount] = {false, false, false, false, false, false, false};
 
     bool configured(Accel a) const { return !members[accel_index(a)].empty(); }
     bool runnable(Accel a) const {

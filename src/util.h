@@ -102,6 +102,9 @@ inline Gdk::RGBA sage()       { return rgb8(0x8A, 0xA6, 0x7E); }
 inline Gdk::RGBA plum()       { return rgb8(0x7E, 0x66, 0x99); }
 inline Gdk::RGBA sand()       { return rgb8(0xC9, 0xB8, 0x96); }
 inline Gdk::RGBA coral()      { return rgb8(0xD9, 0x69, 0x4F); }
+// Added 2026-12-09 for the seventh card, Akida: the six brand accents above
+// were all taken. A teal, chosen to sit apart from slate blue and sage.
+inline Gdk::RGBA teal()       { return rgb8(0x3F, 0x9C, 0x9A); }
 }  // namespace accent
 
 // Brand neutrals for chart chrome (backgrounds / grid / secondary text).
@@ -127,6 +130,8 @@ inline bool device_accent(const std::string& device_name, Gdk::RGBA& out) {
     // NSP below this one matches directly and its power/temperature traces
     // fold onto the card. sand() was the last unused brand accent.
     if (device_name == "Sakura")  { out = accent::sand();       return true; }
+    // BrainChip AKD1000. AkidaProbe names its rows "Akida" to match.
+    if (device_name == "Akida")   { out = accent::teal();       return true; }
 
     // The Qualcomm NSP names itself after the board — "IQ9075", "QCS9075",
     // "QRB…", "SA…" — and only falls back to "Qualcomm" when the device tree

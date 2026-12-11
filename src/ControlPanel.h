@@ -303,7 +303,8 @@ private:
     Gtk::ComboBoxText qualcomm_backend_; // Qualcomm row: HTP / GPU / CPU
 
     Gtk::CheckButton* accel_check_[kAccelCount] = {nullptr, nullptr, nullptr,
-                                                   nullptr, nullptr};
+                                                   nullptr, nullptr, nullptr,
+                                                   nullptr};
     // What the user last asked for, per card, independent of whether the
     // current subject happens to support it. A checkbox forced off because a
     // model has no build for that card comes back on when one does, instead of
@@ -311,7 +312,7 @@ private:
     // NB every entry must be spelled out: a short initializer leaves the tail
     // value-initialized to *false*, which would silently disable a new card
     // everywhere without any other symptom.
-    bool accel_wanted_[kAccelCount] = {true, true, true, true, true};
+    bool accel_wanted_[kAccelCount] = {true, true, true, true, true, true, true};
 
     // The control state as it was before automation first touched it. Every
     // step is applied as baseline + [automation] defaults + that step's

@@ -90,12 +90,15 @@ ACCEL_COLORS = {
     "axelera":  "#E0A24B",   # amber
     "qualcomm": "#7E6699",   # plum
     "sakura":   "#C9B896",   # sand
+    "akida":    "#3F9C9A",   # teal
 }
 
 # Accel enum order — fixes series order everywhere in the app, so the legends
 # here line up with the GUI's.
+# Akida is appended, not sorted: the enum appends (see Catalog.h), so the
+# order stopped being alphabetical with the seventh card.
 ACCEL_ORDER = ["axelera", "deepx", "hailo", "memryx", "qualcomm",
-               "sakura"]  # alphabetical, matches enum class Accel
+               "sakura", "akida"]  # matches enum class Accel
 
 # Anything not identified as a card (an unmapped INA228 bridge, the board
 # ambient probe) falls back here, exactly as device_accent() returns false and

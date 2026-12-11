@@ -8,9 +8,9 @@ Guidance for Claude Code when working in this repository.
 edge-AI NPUs — it links each vendor's runtime and drives inference itself, then
 charts the achieved frame rate alongside the power it cost.
 
-Six backends: five M.2 cards (Hailo-8, MemryX MX3, DeepX M1, Axelera Metis,
-EdgeCortix SAKURA-II) and one **SoC-integrated** NPU (the Qualcomm Hexagon NSP
-on a Dragonwing IQ-9075).
+Seven backends: five M.2 cards (Hailo-8, MemryX MX3, DeepX M1, Axelera Metis,
+EdgeCortix SAKURA-II), one PCIe card (BrainChip Akida AKD1000) and one
+**SoC-integrated** NPU (the Qualcomm Hexagon NSP on a Dragonwing IQ-9075).
 Every one is optional and auto-detected, and it builds on **x86_64 and aarch64**
 — see **Host specifics**, which describes two quite different machines.
 
@@ -190,9 +190,10 @@ Three layers, cleanly separated. Keep it that way.
     The legend and checkbox rows track a separate `col` counter so hiding a
     card leaves no gap in the row.
 - **`Catalog.{h,cpp}`** — pure data, no GTK. The `Accel` enum
-  (**Axelera/DeepX/Hailo/MemryX/Qualcomm/Sakura — alphabetical since
-  2026-10-31; Sakura appended 2026-12-09, which kept that order only because S
-  follows Q**,
+  (**Axelera/DeepX/Hailo/MemryX/Qualcomm/Sakura/Akida — alphabetical from
+  2026-10-31 until Akida; Sakura appended 2026-12-09, which kept that order only
+  because S follows Q; Akida appended the same day and BROKE it, deliberately,
+  rather than move six cards' indices**,
   and the order fixes every graph's series order)
   plus an INI reader for `config/models.conf`. **Append to that enum, never
   insert** — `accel_index()`/`accel_at()` are raw casts, so a card's position is
@@ -2334,9 +2335,10 @@ async is the slower mode there):
 | Axelera | `axr_run_model_instance()` | **1.8 only, and internal** — `axr_run_async_model_instance()` |
 | Qualcomm | `QnnGraph_execute()` | **none exists** |
 | Sakura | `MeraRuntime::Run()` | `RunAsync()` → `RunHandle` — **native but 2.7-4x SLOWER**, one run in flight |
+| Akida | `Model::forward()` (blocks per batch) | **none at the Model level** (`HardwareDevice::enqueue/fetch` is below it) |
 
 `accel_has_both_api_modes()` drives the UI: Hailo, DeepX, MemryX, Axelera **and
-Sakura** get radios; **Qualcomm alone** gets a static line from
+Sakura** get radios; **Qualcomm and Akida** get a static line from
 `accel_sole_api_mode_note()`. Sakura's radios are offered on the Axelera
 precedent — the entry point is genuinely the vendor's — but its default is
 **Sync** and `api_mode_note()` carries the measured penalty, because a mode
@@ -3441,6 +3443,73 @@ suspect and pushed MemryX's to an impossible 105 %. And the YOLO artifacts are
 fine-tune, so they are stock pretrained weights calibrated on 6 images — fine
 for throughput, **not accuracy-validated**.
 
+## The BrainChip Akida AKD1000 (2026-12-09)
+
+**`Accel::Akida` was appended as the seventh card**, `kAccelCount` 6 → 7, and
+that broke the alphabetical order (see `Catalog.{h,cpp}` above). Colour is a new
+`accent::teal()` (`#3F9C9A`) — the six brand accents were all taken — mirrored in
+`ACCEL_COLORS` in `tools/csv-to-html-plot.py`. PCI vendor `0x1e7c`.
+
+**No separate C++ SDK exists.** The API ships inside the `akida` Python wheel:
+`libakida.so.2` at the package root, public headers under `api/`, and three
+headers those include (`akida/{dense,shape,span}.h`) only under `engine/api/`.
+CMake globs `~/mb-edgeai/akida-env/lib/python*/site-packages/akida`;
+`$MB_AKIDA_DIR` / `-DAKIDA_DIR=` override. **The headers need C++20** (defaulted
+`operator==`), so `bench_akida.cpp` alone is built `-std=c++20` and nothing else
+includes them.
+
+Three things the headers do not tell you, each found by a failed run:
+
+- **An `.fbz` is snappy-compressed**, one block followed by tens of KB of zero
+  padding. `Model::from_buffer()` wants the raw flatbuffer and answers an `.fbz`
+  with "Unable to parse model." The snappy that decodes it is in the Python
+  extension (`core.so`), not exported by `libakida.so.2`, and this host has no
+  snappy headers — so `bench_akida.cpp` carries a small raw-snappy decoder.
+- **C++ `Model::map()` is Python's `MapMode.Minimal`, not its default.** Python's
+  default `AllNps` is a Python-side search (`akida/mapping.py`, `_map_search`)
+  that bisects `MapConstraints::cnp_max_filters` to spread layers over more
+  NPs. A bare `map()` was **4x slower** on the device — 325 vs 1239 fps, same
+  input, bit-identical outputs — so `map_all_nps()` reproduces the search
+  criterion for criterion. After it: 621 / 1169 / 1331 fps at batch 1 / 4 / 8
+  against Python's 498 / 1039 / 1238 (3-layer synthetic model).
+- **`hw_only=false`, then refuse any non-Hardware sequence.** `hw_only=true`
+  does not mean "no CPU", it means "one hardware sequence" — the whole model
+  resident on the mesh at once. MobileNet-V1 1.0/224 (110 NPs minimal, 78 on
+  the card) fails it with "Not enough hardware components of type CNP1
+  available", but maps with `hw_only=false` into **2 sequences, both
+  Hardware** (2026-12-10). The card is reprogrammed between them on every
+  `forward()`, so it is slow (Python: 3 / 9 / 14 fps at batch 1 / 4 / 8) but it
+  is all Akida work. The search ranks fewest sequences first, so models that
+  fit stay in one. The real guard against timing the host CPU is the
+  backend check: any `Software` sequence fails the load.
+
+**Depth is the batch per `forward()` call** (1-8, default 4). Akida pipelines a
+batch's frames through its NPs and all of them are computed, so `run_frame()`
+returns the batch — the fixed-batch Axelera rule. Sync only. One model per run:
+`map()` programs the whole mesh, so a pipeline would reprogram it every frame;
+the runner refuses one.
+
+**What it can run.** Akida 1.0: strictly sequential, bounded ReLU, 1/2/4-bit.
+Of the shared rows only **MobileNet-V1**; the catalog also carries two
+Akida-only rows, **AkidaNet 0.5** and **DS-CNN** (KWS). No `.fbz` is published —
+`data.brainchip.com/models/AkidaV1/` serves `.h5` only — so every key is
+`source = local`, made with `CNN2SNN_TARGET_AKIDA_VERSION=v1 cnn2snn convert`
+from the `iq8_wq4_aq4` builds. MetaTF is **not installed on this host**.
+
+**No telemetry, by design of the board.** This host's card is the **AKD1000
+M.2 module**, and BrainChip's *Akida M.2 Board User Guide V1.0* (p. 2): "Power
+measurement is not available on the M.2 boards. Power measurement is supported
+only on the AKD1000 & AKD1500 PCIe boards, which include onboard current
+monitoring hardware." libakida does not check the board, so
+`toggle_power_measurement(true)` / Python's `soc.power_measurement_enabled =
+True` throw `Unable to init INA: failed to send to bus: -2` (or `-4`) — expected,
+not a fault. Traced 2026-12-10: nothing answers at the INA's I2C address 0x40,
+the I3C fallback fails too, and an I2C scan of 0x08-0x77 finds no device at
+all. So there is no `AkidaProbe`, and fps/W needs the M.2 INA228 adapter on the
+3.3 V rail (as for Axelera, DeepX and MemryX) plus an `= Akida` line in
+`config/ina228.conf`. The guide quotes ~1 W typical for this module. Detail in
+the mb-brainchip skill, `references/runtime.md` → "The INA error on M.2".
+
 ## Measurement choices (don't quietly change these)
 
 The runners deliberately keep host work out of the timed loop, so the number is
@@ -3495,7 +3564,9 @@ Computed 2026-08-08 from the source ONNX in
 
 | model | input | GMAC/frame | **GOP/frame** | params |
 | --- | --- | ---: | ---: | ---: |
+| MobileNet-V2 | 224x224 | 0.301 | **0.60** | 3.49 M |
 | ArcFace MobileFaceNet | 112x112 | 0.438 | **0.88** | 2.04 M |
+| MobileNet-V1 | 224x224 | 0.569 | **1.14** | 4.21 M |
 | SCRFD-500M | 640x640 | 0.734 | **1.47** | 0.63 M |
 | OSNet x1.0 | 256x128 | 0.979 | **1.96** | 2.16 M |
 | SCRFD-2.5G | 640x640 | 3.428 | **6.86** | 0.82 M |
@@ -3503,6 +3574,14 @@ Computed 2026-08-08 from the source ONNX in
 | SCRFD-10G | 640x640 | 13.341 | **26.68** | 4.23 M |
 | YOLOv8s | 640x640 | 14.301 | **28.60** | 11.2 M |
 | YOLOv8m | 640x640 | 39.468 | **78.94** | 25.9 M |
+
+The two MobileNet rows (added 2026-12-09, width multiplier 1.0) are NOT in
+`--check`, because their ONNX is not in the reference folder. V2 was counted on
+DeepX's `dx_com` sample `MobileNetV2-1.onnx` and cross-checked on a torchvision
+`mobilenet_v2` export (identical 0.301 GMAC). V1 has no ONNX anywhere on this
+host, so it was counted on an ONNX exported from the paper's architecture
+(Howard et al. 2017, Table 1; random weights, which do not affect the count).
+Both match the published figures: 300 M / 569 M mult-adds, 3.4 M / 4.2 M params.
 
 **The counter is `tools/model-ops.py`** — it was ad-hoc when this section was
 first written; it is now in the repo, with `--check` reproducing every row above

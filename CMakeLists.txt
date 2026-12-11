@@ -177,8 +177,34 @@ if(NOT MB_HAVE_SAKURA)
   message(STATUS "SAKURA-II backend: disabled (MERA headers / libs not found)")
 endif()
 
+# BrainChip Akida (AKD1000). Like MERA, no system install: the C++ API ships
+# INSIDE the `akida` Python wheel -- libakida.so.2 at the package root, public
+# headers under api/, and three headers those include (akida/dense.h,
+# shape.h, span.h) only under engine/api/. So both include dirs are needed.
+#
+# $MB_AKIDA_DIR (or -DAKIDA_DIR=) names the wheel's akida/ package directory.
+# The default globs the akida-env venv on this host for any python version.
+if(NOT DEFINED AKIDA_DIR AND DEFINED ENV{MB_AKIDA_DIR})
+  set(AKIDA_DIR "$ENV{MB_AKIDA_DIR}")
+endif()
+if(NOT DEFINED AKIDA_DIR)
+  file(GLOB _akida_dirs "$ENV{HOME}/mb-edgeai/akida-env/lib/python*/site-packages/akida")
+  if(_akida_dirs)
+    list(GET _akida_dirs -1 AKIDA_DIR)
+  endif()
+endif()
+set(MB_HAVE_AKIDA OFF)
+if(DEFINED AKIDA_DIR AND EXISTS "${AKIDA_DIR}/libakida.so.2"
+   AND EXISTS "${AKIDA_DIR}/api/akida/model.h"
+   AND EXISTS "${AKIDA_DIR}/engine/api/akida/dense.h")
+  set(MB_HAVE_AKIDA ON)
+  message(STATUS "Akida backend:     ENABLED (${AKIDA_DIR})")
+else()
+  message(STATUS "Akida backend:     disabled (akida wheel with C++ API not found)")
+endif()
+
 if(NOT MB_HAVE_HAILO AND NOT MB_HAVE_DEEPX AND NOT MB_HAVE_AXELERA AND NOT MB_HAVE_MEMRYX
-   AND NOT MB_HAVE_QUALCOMM AND NOT MB_HAVE_SAKURA)
+   AND NOT MB_HAVE_QUALCOMM AND NOT MB_HAVE_SAKURA AND NOT MB_HAVE_AKIDA)
   message(WARNING "No accelerator SDK found — the GUI will build but can run "
                   "no benchmarks (telemetry only).")
 endif()
@@ -283,6 +309,22 @@ if(MB_HAVE_SAKURA)
   set_target_properties(mb-benchmark PROPERTIES
     BUILD_RPATH "${_sakura_rpath_str}" INSTALL_RPATH "${_sakura_rpath_str}")
   target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_SAKURA=1)
+endif()
+
+if(MB_HAVE_AKIDA)
+  target_sources(mb-benchmark PRIVATE src/bench_akida.cpp)
+  # The Akida headers use defaulted operator== (C++20). Only this file
+  # includes them, so only this file is built as C++20; the rest stays 17.
+  set_source_files_properties(src/bench_akida.cpp PROPERTIES COMPILE_OPTIONS "-std=c++20")
+  target_include_directories(mb-benchmark PRIVATE
+    "${AKIDA_DIR}/api" "${AKIDA_DIR}/engine/api")
+  target_link_libraries(mb-benchmark PRIVATE "${AKIDA_DIR}/libakida.so.2")
+  # libakida.so.2 has no SONAME-resolvable home outside the venv, and it pulls
+  # its own vendored libgomp from ../akida.libs via its own RPATH. APPEND, not
+  # set_target_properties: the SAKURA block above already owns this property.
+  set_property(TARGET mb-benchmark APPEND PROPERTY BUILD_RPATH "${AKIDA_DIR}")
+  set_property(TARGET mb-benchmark APPEND PROPERTY INSTALL_RPATH "${AKIDA_DIR}")
+  target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_AKIDA=1)
 endif()
 
 if(FTDI_FOUND)

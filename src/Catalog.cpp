@@ -121,6 +121,11 @@ const char* accel_name(Accel a) {
         // nothing a user would recognise. SakuraProbe names its telemetry rows
         // "Sakura" too, so unlike Qualcomm this one DOES fold onto the card.
         case Accel::Sakura:   return "Sakura";
+        // The vendor's product name rather than the part (AKD1000). There is
+        // no AkidaProbe: the M.2 module has no power meter (see CLAUDE.md), so
+        // watts reach this card only from an INA228 mapped `= Akida` in
+        // config/ina228.conf, which folds onto this name like the other M.2s.
+        case Accel::Akida:    return "Akida";
     }
     return "?";
 }
@@ -133,6 +138,7 @@ const char* accel_vendor(Accel a) {
         case Accel::MemryX:  return "memryx";
         case Accel::Qualcomm: return "qualcomm";
         case Accel::Sakura:   return "sakura";
+        case Accel::Akida:    return "akida";
     }
     return "?";
 }
@@ -175,6 +181,12 @@ bool accel_compiled_in(Accel a) {
 #else
             return false;
 #endif
+        case Accel::Akida:
+#ifdef MB_HAVE_AKIDA
+            return true;
+#else
+            return false;
+#endif
     }
     return false;
 }
@@ -196,6 +208,7 @@ static unsigned accel_pci_vendor(Accel a) {
         case Accel::MemryX:   return 0x1fe9;
         case Accel::Qualcomm: return 0;  // SoC-integrated, nothing on the bus
         case Accel::Sakura:   return 0x1fdc;
+        case Accel::Akida:    return 0x1e7c;  // BrainChip; AKD1000 is device bca1
     }
     return 0;
 }
