@@ -17,7 +17,8 @@ What this fork adds:
     `_classify_metric`;
   * the benchmark half of the schema — `<vendor>_fps`, `_fps_per_w`,
     `_mj_per_frame` — as three more charts;
-  * the run's own context (`bench_state`, `bench_model`, `<vendor>_cfg`,
+  * the run's own context (`bench_state`, `bench_model`, `bench_mode`,
+    `bench_source`, `<vendor>_cfg`,
     `host`) as a summary table, and `message` as a log. `bench_target_fps` is
     read and deliberately not shown — the runs here are all max-speed, so a
     column repeating "max" carried nothing;
@@ -210,8 +211,8 @@ _BENCH_RE = re.compile(
 
 # Context columns — not plotted, but not unrecognized either. Skipping these
 # quietly is the difference between a clean run and 40 lines of stderr.
-_CONTEXT_COLS = {"host", "bench_state", "bench_model", "bench_target_fps",
-                 "message"}
+_CONTEXT_COLS = {"host", "bench_state", "bench_model", "bench_mode",
+                 "bench_source", "bench_target_fps", "message"}
 
 
 def _classify_metric(met):
@@ -676,6 +677,11 @@ def extract_runs(rows, context, bench, t0,
     if st_idx is None:
         return []
     model_idx = context.get("bench_model")
+    # Added 2026-12-24 and absent from every earlier log, so every read of
+    # them tolerates None: a run from before the columns existed shows no
+    # mode line rather than an empty one.
+    mode_idx = context.get("bench_mode")
+    source_idx = context.get("bench_source")
     cfg_idx = {v: i for v, met, i, _ in bench if met == "cfg"}
     fps_idx = {v: i for v, met, i, _ in bench if met == "fps"}
 
@@ -692,12 +698,19 @@ def extract_runs(rows, context, bench, t0,
         active = state in ACTIVE
         if active and cur is None:
             cur = {"t_start": t, "t_end": t, "model": cell(r, model_idx),
+                   "mode": cell(r, mode_idx), "source": cell(r, source_idx),
                    "cfg": {}, "samples": {},
                    "avg": {}, "cold": {}, "sustained": {}}
         if active:
             cur["t_end"] = t
             if not cur["model"]:
                 cur["model"] = cell(r, model_idx)
+            # Same first-non-empty rule as the model: the opening `starting`
+            # row is written before run_items_ is populated, so the value
+            # arrives a tick late.
+            for k, i in (("mode", mode_idx), ("source", source_idx)):
+                if not cur[k]:
+                    cur[k] = cell(r, i)
             for v, i in cfg_idx.items():
                 c = cell(r, i)
                 if c:
@@ -1084,8 +1097,14 @@ def runs_html(runs, sustained_after):
         for j, v in enumerate(cards):
             lead = ""
             if j == 0:
+                # The mode belongs beside the model, not in a column of its
+                # own: it qualifies every fps on the row. An End-to-End rate
+                # and a Model-only one are different measurements, so a table
+                # that does not say which invites them to be read as a ladder.
+                how = " · ".join(x for x in (r.get("mode"), r.get("source")) if x)
+                sub = f'<br><span class="dim">{esc(how)}</span>' if how else ""
                 lead = (f'<td rowspan="{rowspan}">{n}</td>'
-                        f'<td rowspan="{rowspan}">{esc(r["model"])}</td>'
+                        f'<td rowspan="{rowspan}">{esc(r["model"])}{sub}</td>'
                         f'<td rowspan="{rowspan}">{span}<br>'
                         f'<span class="dim">{dur}</span></td>')
             if v is None:

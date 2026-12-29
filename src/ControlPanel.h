@@ -11,6 +11,7 @@
 #include <gtkmm/button.h>
 #include <gtkmm/checkbutton.h>
 #include <gtkmm/comboboxtext.h>
+#include <gtkmm/entry.h>
 #include <gtkmm/grid.h>
 #include <gtkmm/label.h>
 #include <gtkmm/listbox.h>
@@ -39,6 +40,39 @@ public:
     // The currently selected subject resolved into one item per enabled,
     // supported accelerator. Empty when nothing runnable is selected.
     std::vector<BenchItem> selection() const;
+
+    // How much work is in the timed loop. Per run, not per card -- there is
+    // one input source, so every item in a run carries the same value.
+    BenchMode bench_mode() const;
+    // Where the bytes come from, resolved from the Source radios. A camera is
+    // identified by bus_info, never by /dev/videoN.
+    SourceSpec bench_source() const;
+
+    // One Stream window per card, instead of every card's boxes overlaid on
+    // one. Only meaningful in End-to-End, which is the only mode that draws
+    // anything; the checkbox greys in Model-only.
+    bool stream_per_card() const;
+
+    // Why the current selection cannot be run End-to-End, as a ready-to-show
+    // status line (Pango markup), or "" when it can -- including whenever the
+    // mode is Model-only, which imposes no such requirement.
+    //
+    // Exposed because the idle status line lives in MainWindow and is rewritten
+    // every tick: the panel sets this the instant the mode or the model
+    // changes, and MainWindow re-asserts THE SAME STRING afterwards instead of
+    // overwriting it with "Idle - select a model and press Start."
+    std::string e2e_block_status() const;
+
+    // Which class-name list the selected subject's indices mean (`labels =`),
+    // for the Stream overlay. Empty when it has none. A one-line accessor
+    // rather than exposing current_subject(), which is private because every
+    // other consumer wants a BenchItem and not a catalog row.
+    std::string label_set() const;
+    // Re-enumerate USB cameras and repopulate the combo, keeping the current
+    // choice when that camera is still present. Called at construction and
+    // from the Refresh button -- a camera plugged in after launch is the
+    // normal case, and nothing else here would notice it.
+    void refresh_cameras();
 
     // Target frame rate, or <= 0 for "max speed".
     double target_fps() const;
@@ -242,9 +276,29 @@ private:
     class SubjectRow;
 
     void populate(Gtk::ListBox& list, const std::vector<BenchSubject>& subjects);
+    // Wrap one built section body in a collapsible frame and append it: the
+    // title on the left of a header row, a disclosure button hard right, the
+    // body below. The panel carries a lot of controls and most of them are
+    // set once a session, so any section can be folded away to give its height
+    // back to the model list.
+    //
+    // The header is a row INSIDE the frame rather than the frame's own label
+    // widget: GtkFrame allocates a label widget its *natural* width at
+    // label_xalign and never stretches it, so a right-aligned button in there
+    // would sit beside the title instead of at the panel's right edge.
+    //
+    // Per-session, like the header bar's panel toggle — neither app has a
+    // preference store, and adding one for this would be the first. The
+    // starting state is per section: Graphs and Telemetry are display filters
+    // that are set once and then left, so they start folded.
+    void append_section(const char* title, Gtk::Widget& body,
+                        bool expanded = true);
     const BenchSubject* current_subject() const;
     // Grey out accelerators the selected subject has no compiled model for.
     void refresh_accel_sensitivity();
+    // Why End-to-End is unavailable for this subject, or "" when it is not.
+    // Static: it is a property of the catalog row, not of the panel's state.
+    static std::string e2e_model_reason(const BenchSubject* s);
     void select_first_runnable();
     // Depth means nothing on a card running Sync (one frame by definition), so
     // grey that card's spin button when its own API radio says Sync.
@@ -297,6 +351,26 @@ private:
     // double_buffer, so the control says so instead of dressing it as 1-2.
     // BenchItem::depth is still the transport (1 = off, 2 = on) so nothing
     // downstream of ControlPanel changes.
+    // ---- Stream mode (Inference frame) ------------------------------------
+    //
+    // Two independent axes, deliberately two controls: Mode says how much work
+    // is timed, Source says where the bytes come from. All six combinations
+    // mean something -- End-to-End + Synthetic in particular measures the
+    // host's pre/post cost with no camera attached, reproducibly.
+    Gtk::CheckButton mode_model_{"Model-only"}, mode_e2e_{"End-to-End"};
+    // A CheckButton with no group -- a real check box, not a third radio in
+    // that row: it is orthogonal to the mode rather than another value of it.
+    Gtk::CheckButton stream_split_{"Separate window per card"};
+    Gtk::CheckButton src_synth_{"Synthetic"}, src_file_{"File"}, src_cam_{"Camera"};
+    Gtk::ComboBoxText camera_combo_;
+    Gtk::Button camera_refresh_{"Refresh"};
+    Gtk::Entry file_entry_;
+    // Enumerated cameras, in the combo's order. The combo's active row indexes
+    // this, and `bus_info` is what reaches BenchItem -- so a camera that moved
+    // from /dev/video0 to /dev/video2 is still the same choice.
+    std::vector<CameraInfo> cameras_;
+    void refresh_source_sensitivity();
+
     Gtk::CheckButton axelera_dbuf_on_{"On"}, axelera_dbuf_off_{"Off"};
     Gtk::SpinButton qualcomm_nsps_;      // Qualcomm row: Hexagon NSPs (1-2)
     Gtk::ComboBoxText qualcomm_perf_;    // Qualcomm row: HTP DCVS mode

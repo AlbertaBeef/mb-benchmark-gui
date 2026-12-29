@@ -220,6 +220,297 @@ Three layers, cleanly separated. Keep it that way.
   card; `runnable(a)` = it is also on disk. The UI greys on the first and shows
   "(pending)" on the second. To add a model, add a `[model:*]` section — no code
   change, no rebuild.
+
+  **TWO KEYS, TWO QUESTIONS: `input = <kind>` GATES THE MODE AND `task = <head>`
+  GATES THE BOXES** (2026-12-28). They must not be conflated, and the one-day
+  history of conflating them is the reason this paragraph is long.
+
+  - **`input`** — `image` or `audio` — answers *may this row run End-to-End at
+    all?* `BenchSubject::has_image_input()`. End-to-End captures a frame,
+    letterboxes it and pushes it through the card, so it needs a model that
+    takes an image: **eleven of the twelve rows, and all five pipelines**.
+  - **`task`** — the head — answers *can the overlay draw?*
+    `has_e2e_head()`, true for `detect.yolov8` (`postprocess_yolo.{h,cpp}`)
+    **and, since 2026-12-28, `detect.scrfd` (`postprocess_scrfd.{h,cpp}`)**.
+    **False is NOT a refusal**: the run goes ahead and reports no detections,
+    which `<vendor>_cfg` records as `no decode` so a 0-boxes row cannot be
+    mistaken for a run that found nothing. `embed` is the live example —
+    OSNet and ArcFace run End-to-End and draw nothing, correctly. The key
+    still names the HEAD and a bare `detect` would still be wrong: the two
+    decoders share not one line.
+
+  **SCRFD DECODES NOW, and it is a SECOND decoder rather than a relaxed
+  first** (2026-12-28) — exactly what the note under `kE2EHead` demanded.
+  Ported from `envic_ai_python/ai_common/postprocess_scrfd.py`.
+  `MB_SCRFD_CONF` / `MB_SCRFD_IOU` default to **0.30 / 0.60**, which is that
+  file's pair and deliberately NOT YOLO's 0.25/0.70: the thresholds are shared
+  across every CARD so a detection count is a comparison, and they are **not**
+  shared across HEADS — 0.70 is Ultralytics' NMS default, and faces barely
+  overlap, so it leaves visible near-duplicates on one face.
+  - **NINE TENSORS, and the two cards hand them over in DIFFERENT SHAPES.**
+    Hailo: 9 × UINT8 NHWC `[H][W][A*k]` with a per-output `qp_scale`/`qp_zp`,
+    so A = 2 lives in the **channels** (2 / 8 / 20). DeepX: 9 × FLOAT32
+    `[1][N][k]` with the anchors already folded into **N** (1 / 4 / 10).
+    Both reduce to the same per-anchor layout, which is why one decoder
+    serves both and the runners differ only in whether they dequantize.
+  - **THAT DIFFERENCE IS A TRAP AND IT WAS WALKED INTO.** The geometry check
+    was `fw*fh*a == anchors`, where `a` is the anchor multiplicity *in the
+    channel dimension* — true on Hailo, and 1 on DeepX, where it is in the
+    rows. It **passed on Hailo and silently refused every DeepX frame**: 258
+    faces against 0 over the same 120 images, reported as `decode scrfd` on
+    both. The real invariant is that `anchors` divides evenly into `fw*fh`
+    and the quotient is the SAME at every level — it holds wherever the
+    vendor put the anchor dimension. **One card working is not the decode
+    working.**
+  - **Grouped BY SHAPE, never by name.** DeepX names them `score_8`/`bbox_8`;
+    Hailo names the layer (`conv41`/`conv42`/`conv43`) and orders them however
+    the compiler landed. Tensors sharing a row count are one stride level;
+    within a level the column counts are A, 4A, 10A; levels sort by anchor
+    count descending = smallest stride first. Any step failing returns false
+    and the run says `no decode` rather than decoding something.
+  - **Hailo stays on UINT8 output and dequantizes in `post_us`.** Asking
+    HailoRT for FLOAT32 would move ~222 k conversions **inside `infer()`** —
+    host cost charged to the card, in the one mode whose purpose is
+    separating the two. Same reasoning as `hef_has_nms()`.
+  - **FCR AND NHWC ARE THE SAME THING HOST-SIDE**, so both orders are taken
+    and read as plain NHWC. `hailort.h` says of FCR "Host side: [N,H,W,C]" and
+    only the **device** side pads to 8; the frame sizes confirm it — 80×80×20
+    arrives as exactly 128000 bytes, not the 153600 a padded 24 channels
+    would give. Do not "fix" this by requesting a transpose.
+  - **THE FIVE LANDMARKS ARE THE VERIFICATION, not decoration.** They come
+    off the same anchor as the box, so they cost nothing, and they are the one
+    check a plausibly-placed-but-wrong box cannot pass. Measured on
+    `coco2017_repr400/000000023631.jpg`: eyes level and 9 px apart, nose
+    centred below them, mouth corners below that, every point inside its own
+    box, **both cards agreeing to ≤1 px**. `Detection::lm[10]`/`nlm` (the
+    POINT count, so 5); `unletterbox()` maps them with the box, and forgetting
+    that leaves five dots in letterbox coordinates under a correct box.
+  - **Cross-card agreement over 200 COCO images: 351 of 364 boxes matched** at
+    IoU > 0.5, score ratio **1.007** (median 1.001). All 13 misses sit in the
+    0.25–0.35 band and 11 are under 0.25 % of image area — quantization noise
+    at the threshold on the smallest faces. That pairing is what proves BOTH
+    layouts, and it is how the DeepX bug above was caught.
+  - **The overlay needs the HEAD to name a class.** `cls = 0` is `person` to
+    YOLOv8 and `face` to SCRFD; `StreamWindow::set_head()` carries the run's
+    `task` across, from `items.front().task` in `start_stream_views()`. Before
+    it, an SCRFD box was labelled `person` — a detector that looks like it is
+    working and is not.
+  - **THE SAKURA-II WAS AN INPUT PROBLEM, NOT A DECODE ONE**, and the input
+    side now does float32. Its SCRFD deployments are `*_bf16`, FLOAT32
+    **NCHW** in, so `image_input()` refused them outright — the 8-bit test
+    that stops a float artifact being fed RGB bytes read as floats. Confirmed
+    in `logs/mb-benchmark-20261228-183226.csv`: `sakura_fps` is 0.000000 for
+    the whole SCRFD run while Hailo and DeepX sit at 30 (camera-bound). Its
+    nine outputs are byte-for-byte the DeepX shape, so the decoder serves it
+    unchanged.
+
+  **HOST-SIDE INPUT NORMALIZATION, AND THE SAKURA-II IS THE ONLY CARD THAT
+  NEEDS IT** (2026-12-28). Every other artifact folds its preprocessing into
+  the compile — a HEF into its quantization, a `.dxnn` into the DX-COM JSON —
+  and takes uint8, so letterbox()'s bytes go straight in. The `*_bf16`
+  deployments were compiled from the source ONNX by
+  `deploy_with_mera_wrapper()`, which calibrates nothing and folds nothing, so
+  the host owes them the recipe the ONNX was trained with. `input_norm()` in
+  `bench_sakura.cpp`.
+  - **IT IS KEYED ON THE HEAD, AND THAT IS SAFE ONLY BECAUSE THE RULE IS
+    SELF-LIMITING**: the host normalizes only when the input dtype is
+    **float32**, and an artifact that folded its preprocessing in arrives as
+    uint8 and never reaches the table. A future SCRFD compiled *with*
+    normalization therefore still works, with no entry consulted.
+  - **A HEAD WITH NO ENTRY IS REFUSED, NEVER DEFAULTED.** SCRFD is
+    `(rgb - 127.5)/128` — InsightFace's published recipe, and what
+    `ai_reference/ai_detector_scrfd.py` uses. **`embed` is deliberately
+    absent**: ArcFace and OSNet are the other two float32 deployments on this
+    card and want *different* recipes (`(x-127.5)/127.5` and ImageNet
+    mean/std, both in `ai_reference/`), so they stay refused rather than
+    borrowing SCRFD's. One entry each, when each has been measured — the
+    wrong one produces perfectly plausible timings for nonsense, which is the
+    exact failure the 8-bit test was guarding against.
+  - **The normalize and the de-interleave land in `pre_us`**, not in device
+    time. It is host work this pipeline genuinely has to do and it is
+    precisely the cost End-to-End exists to expose — on this card alone,
+    which is itself worth knowing.
+  - A `norm =` key in `models.conf` is the escape hatch if an artifact ever
+    disagrees with its head's published recipe. Nothing needs it yet; adding
+    one now would be inventing a config surface for a table with one row.
+  - **`tools/e2e-compare.cpp` never set `item.task`**, so it reported
+    `no decode` for **every** model — YOLOv8 included — while the GUI decoded
+    them fine, because `ControlPanel::selection()` does set it. Fixed, and
+    `--conf`/`--iou` now set both heads' variables. A driver that differs from
+    the app in a field the app relies on is worse than no driver.
+
+  **It cannot be derived from `task`, and DS-CNN is why.** It is `classify` like
+  ResNet-50 and takes a 49×10 MFCC, not a frame — so the catalog has to state
+  the input, and it is the only row End-to-End refuses.
+
+  **`has_e2e_head()` WAS THE MODE GATE FOR ONE DAY AND IT WAS TOO STRICT BY A
+  WHOLE AXIS.** `!is_pipeline && task == kE2EHead` refused every classifier,
+  both embedders, all three SCRFDs and all five pipelines — including **People
+  Tracking · YOLOv8s/m, which had been running and drawing boxes the day
+  before** (their stage 0 *is* a YOLOv8 head; the `!is_pipeline` had no
+  exceptions in it). The whole Pipelines tab greyed out and Start refused:
+  `logs/mb-benchmark-20261227-134533.csv` is 33 rows, 13:45:34 → 13:46:06,
+  `bench_state` **idle** throughout, no run ever started. The lesson is the
+  shape of the mistake — **a mode whose purpose is measuring capture +
+  pre-process + inference was gated on whether a picture could be drawn**.
+
+  **A PIPELINE ANSWERS FOR STAGE 0, and the CSV says so.** `run_frame_e2e()` on
+  Hailo, DeepX and the SAKURA-II alike uses `stages_.front()` and nothing else —
+  there is no multi-stage End-to-End path anywhere in this tree, so a cascade
+  here measures its detector and the OSNet/ArcFace stage never executes (it is
+  still loaded, so the device holds both models). `BenchItem::e2e_stage0` is set
+  by `ControlPanel::selection()` and `bench_mode` becomes **`end-to-end (stage
+  0)`**, because `bench_model` carries the pipeline's name either way and a
+  reader would otherwise price one detector's rate against a whole chain.
+  `BenchSubject::stage0_{task,input}` are filled from the member model at parse
+  time; an explicit key on the `[pipeline:]` section still wins.
+
+  **Unstated `input` means unknown and is not offered** — Model-only ignores
+  both keys entirely, so an external `$MB_BENCH_MODELS_CONFIG` without them
+  still runs (verified: 12 models, 50 artifacts, nothing offered End-to-End).
+
+  **The per-artifact half moved with it.** Every runner's `supports_e2e()` now
+  asks *can a frame go in* — NHWC, 3 channels, 8-bit — and never *can boxes come
+  out*; `e2e_decodes()` is the second question, asked separately. The 8-bit test
+  is per card and deliberately not uniform: Hailo and DeepX compare the
+  tensor's own byte count against `w·h·3` (**NOT** the buffer size — `PageBuffer`
+  rounds up to a page, so every input would read "not 8-bit"), while the
+  SAKURA-II has to use the plan's **dtype**, since its device buffer is padded
+  to its alignment and the size is only an upper bound. Without that test a
+  float-input artifact passes every shape check and is then fed RGB bytes read
+  as floats: plausible timings for nonsense.
+
+  **THE STREAM VIEW SHOWS EACH CARD'S OWN LATEST FRAME** (2026-12-28). It used
+  to composite everything onto the newest frame EVERY card had reached -- the
+  **minimum** index across cards -- which paced the whole display off the
+  slowest card and labelled every faster one **"catching up"** while it was
+  running flat out. Exactly inverted, and a healthy three-card run read as two
+  stalled cards.
+
+  - `FrameBus` was never the problem and still is not: it has always been
+    newest-wins with nothing queued, so a slow card drops frames rather than
+    draining a backlog. There is no latency for the display to catch up on.
+  - `BenchEngine::DetSlot` now holds the card's own `shared_ptr<const Frame>`,
+    and `take_display()` picks the **newest** frame any card finished.
+    **A per-card window draws its own card's frame**, so it is never stale;
+    only the combined window has anything to reconcile, and it reports the gap
+    as a number (`· 3 back`, dimmed, with the boxes **dashed**) instead of
+    blanking the card. Nothing says "catching up" any more.
+  - The ring is `shared_ptr` because `DisplayFrame` used to carry a `Frame` **by
+    value**: four windows at 30 Hz copying a 900 kB frame each is 108 MB/s of
+    memcpy. `StreamWindow` also caches its Cairo surface by frame index, since
+    the same frame arrives once per card.
+  - **Stop CLOSES the windows, it does not blank them** —
+    `MainWindow::close_stream_views()`. Destroyed rather than hidden, so the
+    next run cannot inherit a window holding the previous run's card filter or
+    label set. Four empty panes left on screen are clutter the user has to
+    dismiss one per card, and a blanked window reads like a live one that
+    stalled.
+
+  **THE FILE SOURCE IS SHARED NOW, AND IT WAS WORTH ~2x ON A MULTI-CARD RUN.**
+  Only the camera went through `FrameBus` before, because V4L2 physically
+  refuses a second opener; a file had nothing forcing the issue, so each card
+  built its own `FileSource` -- its own decode AND its own `Frame::index`
+  counter. Two silent consequences: the indices were **not comparable across
+  cards**, which is the single assumption the Stream view rests on, so any
+  "frames behind" figure was meaningless; and the cards were not looking at the
+  same picture, so "four cards' opinions of one frame" was not what a File run
+  showed. Measured on the same image and card, YOLOv8s on the Hailo-8 goes
+  **61 -> 108 fps** once the decode happens once instead of per card, and
+  `capture_ms` falls from **~6.2 ms to ~0.03 ms** -- so every End-to-End File
+  figure taken before 2026-12-28 was paying N redundant JPEG decodes. With it
+  shared, three cards on one file sit within **6 frames** of each other
+  (measured: DeepX 38 fps `behind=6`, Hailo 108 `behind=1`, SAKURA-II 153
+  `behind=0`).
+
+  **The file bus is GATED on consumption and the camera is NOT**, and the
+  asymmetry is deliberate. A file decodes as fast as the host allows, so with
+  nobody pacing it a still image loops at thousands of frames a second -- a core
+  spent copying ~900 kB over frames no card will ever see, since every tap takes
+  only the newest. The gate makes the bus follow the FASTEST card. A camera must
+  not be gated: `next()` already blocks at the capture rate, and holding off the
+  next read leaves frames ageing in the driver's queue, so the "newest" frame
+  would be one we chose not to collect. **Synthetic is not shared at all** --
+  its contract is that the bytes reaching the device are bit-identical to
+  `fill_pattern()`'s, which `prime_raw()` does per runner.
+
+  **A CLASSIFIER PUTS ITS TOP-1 IN THE LEGEND, beside the box count** -- it has
+  no boxes, so End-to-End on one drew a bare picture and the mode looked like it
+  had done nothing. The name is the **full comma-separated synonym list** as
+  `config/labels-imagenet1000.txt` writes it; the first synonym is often not the
+  recognisable one. `labels = <set>` in `models.conf` names the list, read from
+  `config/labels-<set>.txt` beside the binary (`$MB_BENCH_LABELS_DIR` overrides,
+  which a headless driver needs or every class prints as `class 207`). A missing
+  file costs the names, never the top-1.
+
+  **Four traps, every one of which produced a plausible wrong number:**
+
+  - **SHAPE IS NOT A HEAD, for the third time in one day.** OSNet's output is
+    `1x1x512` and satisfies every test a classifier's does, so the view
+    reported **"class 210, 1.3%" for a re-identification embedding**. Gated on
+    `task == classify` now (`BenchSubject::kClassifyTask`), the same fix the
+    SCRFD-decoded-as-YOLOv8 bug needed. Twice is a pattern: **ask the catalog,
+    confirm with the shape, never the other way round.**
+  - **DO NOT SOFTMAX A DISTRIBUTION.** These HEFs end in a softmax, so the
+    tensor already IS the probabilities, and softmaxing 1000 classes a second
+    time flattens them to within a hair of uniform: top-1 came out at
+    **0.1 % against a true 36.1 %**. The ranking survives (softmax is
+    monotonic), so **this cannot be caught by checking which class won -- only
+    by reading the score.** `finish_topk()` detects a distribution and skips.
+  - **THE SUM BAND HAS TO BE WIDE, because quantization eats it.** A
+    uint8-quantized distribution rounds each of 1000 small probabilities down,
+    and the error is systematic rather than cancelling: measured on one image,
+    ResNet-50's output sums to **1.0039** while MobileNet-V2's sums to
+    **0.8353** and V1's to **0.9098**. A +/-5 % test passed the first and
+    double-softmaxed the other two. The **bounds** ([0,1]) identify a
+    distribution; the sum only has to rule out a logit vector.
+  - **A 1001-LONG VECTOR HAS A BACKGROUND CLASS AT INDEX 0**, which is how the
+    TF-derived MobileNets are exported -- ignoring it shifts every name by one.
+    `class_label_name()` handles it from the vector's own length, which is why
+    the runner reports the class COUNT and not just five indices.
+
+  **THE SCORE IS NOT ALWAYS A PROBABILITY, and the chip says so.** Hailo's
+  `quant_info` arrives with the vstream, so the dequantize is exact; DeepX hands
+  back float32. The **SAKURA-II cannot be calibrated at all**: `io_desc.json`
+  says the ResNet-50 output is Int8 and the MERA runtime API exposes no scale or
+  zero point (checked in `mera_runtime.h` / `rt.h`). An unknown scale **is** the
+  softmax temperature, so that card reports an exact ranking and the chip reads
+  **`rank 1`** rather than a confident percentage the model never produced.
+
+  **Cross-card agreement is the check that this decodes correctly**, and it is
+  cheap: on `coco2017_repr400/000000000714.jpg` (two bathrooms) Hailo and DeepX
+  both answer *washbasin* (41.2 % / 13.6 %), the SAKURA-II *bathtub*, and the
+  two MobileNets *medicine chest* (36.1 %) and *desk* (20.8 %). All bathroom
+  fixtures, independently. Note the pre-processing is `letterbox()`, **not**
+  each classifier's canonical resize + centre-crop -- the cost is what
+  End-to-End measures, and the label is a sanity check rather than an accuracy
+  claim.
+
+  **`FileSource` lost everything after the first frame on a still image**
+  (fixed 2026-12-28, pre-existing). An image opened through `cv::VideoCapture`
+  yields exactly one frame and then ignores `CAP_PROP_POS_FRAMES`, so the rewind
+  failed and the run died with `no frames in <path>` -- while the header
+  promises the source loops forever. It re-opens now, falling back to the frame
+  it already decoded.
+
+  **Hailo's output format follows the HEF, not the mode.** `e2e_ ? FLOAT32 :
+  AUTO` was right while End-to-End ran YOLOv8 alone; now that classifiers run
+  it, that would have HailoRT dequantize a 1000-wide head **inside the timed
+  `infer()` call** for a vector nothing reads — host cost attributed to the
+  card, in the one mode whose whole purpose is separating the two.
+  `hef_has_nms()` peeks the HEF before the vstream params are made.
+
+  It exists because the panel had no way to ask. `refresh_accel_sensitivity()`
+  gated on `accel_has_e2e(a)` — the CARD — so ResNet-50 in End-to-End left all
+  three capable cards ticked, the run **started**, every runner's own
+  `supports_e2e()` correctly refused at load, and all three sat at **0.000000
+  fps** for the whole run. Three such runs are in
+  `logs/mb-benchmark-20261222-194949.csv` (19:50:25, :43, :56). The refusal was
+  right; the offer was the bug. The reason is now a tooltip, the panel's status
+  line **and** Start's refusal message, all from one
+  `ControlPanel::e2e_model_reason()` — `MainWindow::poll_downloads()` re-asserts
+  it every tick rather than overwriting it with "Idle", which is what would
+  otherwise wipe it within a second of it appearing.
 - **`Bench.{h,cpp}`** — the engine, no GTK. One `Worker` thread per card, each
   owning a `BenchRunner` for its whole life (several SDKs keep thread-affine
   state — **create, use and destroy a runner on one thread**). The hot path is
@@ -258,6 +549,32 @@ Three layers, cleanly separated. Keep it that way.
   **Inference** (frame rate), **Accelerators**, **Graphs**, **Telemetry** — and
   Start/Stop with the status line. `selection()` turns the current row plus the
   ticked cards into `std::vector<BenchItem>`.
+
+  **Every one of those four frames collapses** (2026-12-28), from a flat
+  disclosure button at the **right** end of its own header row —
+  `ControlPanel::append_section()`, the one place a section is built. Most of
+  these controls are set once a session, and folded away they give their height
+  back to the model list.
+  - **The header is a row INSIDE the frame, not the frame's label widget.**
+    GtkFrame allocates a label widget its *natural* width at `label_xalign` and
+    never stretches it, so a right-aligned button in there sits beside the
+    title rather than at the panel's edge. That is why the frames are now
+    constructed untitled and the title is a bold `Gtk::Label` within.
+  - **The body's own visibility IS the state** — nothing is mirrored, so the
+    button cannot disagree with what is on screen.
+  - **A flat `Gtk::Button`, not a `Gtk::ToggleButton`**: the arrow direction
+    already says which way it goes. `pan-down-symbolic` / `pan-end-symbolic`
+    are checked present in **both** Adwaita and Yaru — the header bar's panel
+    toggle is one icon rather than two swapped precisely because
+    `sidebar-hide-symbolic` is Yaru-only and renders blank on stock Adwaita.
+  - **Per-session, and the starting state is per section: Graphs and
+    Telemetry start FOLDED**, Inference and Accelerators open. The first two
+    are display filters that are set once and then left; the second two decide
+    what a run actually measures and must be readable without a click.
+    Neither app has a preference store (the only file either writes is a CSV
+    log), so persisting a user's own folds means inventing one — do that
+    deliberately, not as a side effect. The same rule the Ctrl+B panel toggle
+    follows.
 
   **Accelerators is one row per card: name, `Enabled`, then that card's own
   controls** (API mode, depth, and whatever else that vendor exposes).
@@ -690,8 +1007,17 @@ Three layers, cleanly separated. Keep it that way.
     first and stay ISO. **Verified the hard way**: `host` was briefly column 0
     and `csv-to-html-plot.py` died with `ValueError: Invalid isoformat string`,
     not a warning. `host` is column 1 — put anything new *after* `time`.
+  - **`bench_mode` and `bench_source` say what was measured and from what**
+    (2026-12-24). Without the first, a Model-only rate and an End-to-End rate
+    are indistinguishable in a finished CSV and get read against each other —
+    they are different measurements. `bench_mode` is `model-only`, `end-to-end`
+    or **`end-to-end (stage 0)`**, the last for a pipeline, where only
+    `stages_.front()` is fed and timed. `bench_source` is `synthetic`,
+    `file <path>` or `camera <bus_info>`, from `source_label()` in `Catalog.cpp`
+    so there is one spelling. Both are per RUN (every `BenchItem` carries the
+    same pair) and both are **empty between runs**, like `bench_model`.
   - **Only the three free-text columns are quoted** (`bench_model`, `<v>_cfg`,
-    `message`). Telemetry stays unquoted so an idle file is shaped exactly like
+    `message`) — plus `bench_source`, which can carry a path. Telemetry stays unquoted so an idle file is shaped exactly like
     mb-powermon's.
   - **Columns exist for all `kAccelCount` cards**, including those absent from
     the build, and stay empty — two logs from one binary stay diffable.
@@ -3126,6 +3452,70 @@ site-packages and the headers only in the developer package's examples tree.
 `$MB_SAKURA_DIR` overrides. The MERA libs carry their own RPATH to their
 siblings, so they resolve without help.
 
+### THE GTK LOCALE BREAKS ANY DEPLOYMENT WITH A HOST-CPU SUBGRAPH
+
+**Diagnosed and fixed 2026-12-20.** The three SCRFD deployments had **never
+once loaded in the GUI** — six failures per session (three model rows plus the
+three Face Recognition pipelines) from the first session that tried them
+(`logs/mb-benchmark-20261209-075934.csv`) through 2026-12-20, every one with
+
+```
+dmlc/json.h:718: Check failed: (!is_->fail()) is false:
+Error at Line 19, around ^``, Expect number
+  ← tvm::runtime::GraphExecutor::Node::Load(dmlc::JSONReader*)
+  ← RuntimeTvm::LoadDeploymentDirectory ← MeraRuntime::Init() ← SakuraRunner::load()
+```
+
+**The chain, every link measured:**
+
+1. **`Glib::init()` calls `std::locale::global(std::locale(""))`** — the C++
+   global locale goes `"C"` → `"en_US.UTF-8"`. (gtkmm's own init is innocent;
+   it is glibmm, and it happens before any of our code runs.)
+2. `std::numpunct` therefore acquires a **grouping rule with `,` as the
+   thousands separator**.
+3. MERA bundles Apache TVM, and TVM parses a host-CPU subgraph's graph JSON
+   with dmlc's `JSONReader`, which reads integers through `std::istream >> int`.
+4. `mod.json` **line 19** opens `[0, 0, 0]`, the file's first numeric array.
+   `>> int` takes the `0`, reads the `,` as a group separator, demands another
+   digit, finds a space, and sets failbit. Both the empty `^``` context and the
+   stable line number fall straight out of this.
+
+**The artifact is blameless and so is our code** — `strace` shows all 933 bytes
+of `mod.json` read correctly in a single `read()`. dmlc/TVM is simply not
+locale-safe, and this is the GTK process that exposes it.
+
+**Only a deployment carrying a `CPU_TVM` subgraph reaches that parser.** Of the
+eight here, exactly the three SCRFDs have one — MERA split their NCHW→NHWC
+transpose out to the host as `sub_0000__CPU_TVM`, leaving the network as
+`sub_0001__DNA_MERA`. ResNet-50, both YOLOs, OSNet and ArcFace are pure DNA and
+never touch it, **which is why the failure looked model-specific when it is
+not**. A future recipe that lands any host-side op would have hit the same wall.
+
+The fix is `ClassicNumericLocale` in `bench_sakura.cpp`, an RAII guard pinning
+`std::locale::classic()` across the plan load and `Init()` for every stage.
+**Scoped to the load deliberately, not applied process-wide**: the global
+locale also governs how every `std::ostringstream` in the app formats numbers,
+and the graph axis labels are not ours to reformat as a side effect.
+
+**NO HEADLESS DRIVER CAN REPRODUCE THIS, and that is the lesson worth keeping.**
+Nothing in a headless driver calls `Glib::init()`, so the global locale stays
+classic and the bug cannot appear. Nine reproductions passed before the GUI was
+straced — the vendor's Python runtime, the vendor C++ API, **the app's own
+`SakuraRunner::load()`** standalone and on a worker thread, a concurrent
+four-card load, the session's exact model order, three working directories,
+`setlocale()`, every vendor SDK `LD_PRELOAD`ed, and a concurrent `bmc
+telemetry` poll. All green, all irrelevant. **`setlocale()` is the specific red
+herring**: it moves the **C** locale, while this is the **C++** one, and they
+are independent. To reproduce a GUI-only fault in a driver, call `Glib::init()`
+first; `LC_NUMERIC=C` is the zero-code confirmation, since it leaves
+`std::locale("")` without grouping.
+
+Measured after the fix, through the app's own runner with `Glib::init()` called:
+SCRFD-500M **157.5**, SCRFD-2.5G **129.3**, SCRFD-10G **99.9** fps. That last
+figure reproduces the 100.3 fps in the efficiency table below to 0.4 %, which
+settles its provenance — it was always real, it was just never measured through
+the GUI, because through the GUI it could not be.
+
 ### THE OPENMP CAP IS THE WHOLE BALLGAME
 
 MERA's host-side ops are OpenMP and its default thread count is the core count.
@@ -3199,6 +3589,35 @@ does not do it** — the probe reads telemetry only.
 ResNet-50 **1.29x** (1.65 → 1.28 ms), YOLOv8s **1.37x** (6.83 → 5.00 ms). It
 costs ~19 min of compile against ~20 s, which is why it is not the vendor
 default — but a benchmark artifact is compiled once and measured many times.
+
+**`lssakura`'s PID COLUMN IS THE OPENER'S *TID*, AND A DEAD TID DOES NOT MEAN
+A STALE CLAIM** (2026-12-28). This cost a needless `bmc reset`, so the wrong
+reasoning is recorded with the right.
+
+Seen: `lssakura` reporting `0 | in-use | 0000:c1:00.0 | 429395` while
+`ps -p 429395` found nothing and every load failed with `Have not enough
+available Sakura Card`. That reads exactly like a claim leaked by a killed
+process — it was diagnosed as one (a driver piped through `head`, SIGPIPE
+mid-teardown), and `bmc reset` was run on it. **Both halves were wrong.**
+`bmc reset` resets the management controller and **does not touch the device
+claim**, which is the driver's; the claim did not move, which should have been
+the tell.
+
+What was actually happening: the **GUI was running and holding the card**, as
+it is entitled to. The driver records the **TID that called `open()`**, and
+the GUI's Sakura worker thread exits when a run stops while the process keeps
+its fds — so a live, legitimate holder reports a TID that is already gone.
+
+**Resolve the holder by the FD, never by that PID**:
+
+    for p in /proc/[0-9]*; do for fd in $p/fd/*; do
+      case "$(readlink $fd 2>/dev/null)" in *sakura*)
+        echo "$(basename $p) $(cat $p/comm)";; esac; done; done 2>/dev/null
+
+That named `mb-benchmark` in one line. **`Have not enough available Sakura
+Card` means "someone else has it" far more often than it means "wedged"** —
+and on this host the someone else is usually the GUI. Check for a live holder
+before reaching for any reset.
 
 **NEVER MEASURE WHILE A COMPILE RUNS.** The scheduler saturates the host: a
 YOLOv8s reading taken while a background Performance compile was finishing came
@@ -3438,10 +3857,103 @@ DeepX (148) and Axelera (131), behind only Hailo (490). Utilisation is
 pre-quantized INT8 TFLite from `ailia-models-tflite` and its **v1-vs-v1.5
 variant is not established** — the same ±6 % trap that makes the Hailo row
 suspect and pushed MemryX's to an impossible 105 %. And the YOLO artifacts are
-**not the same topology as the other cards'**: EdgeCortix's exporter rewrites
-**SiLU → HardSwish**, and they were built with `-f false` to skip the COCO128
-fine-tune, so they are stock pretrained weights calibrated on 6 images — fine
-for throughput, **not accuracy-validated**.
+built with `-f false`, skipping the recipe's COCO128 fine-tune, so they are
+stock pretrained weights calibrated on **6 images** — fine for throughput, and
+measured below to cost **34 % of the detections**.
+
+**THE SOURCE ONNX IS STOCK SiLU, AND THIS ENTRY SAID OTHERWISE FOR TWELVE
+DAYS.** It read "EdgeCortix's exporter rewrites SiLU → HardSwish", i.e. that
+the YOLO rows ran a different topology from the other cards'. They do not.
+`source_model_files/yolov8s_hardswish_pretrained_640x640.onnx` is
+**byte-identical to `yolov8s.onnx`** (md5 `611b8d67…`, and the same holds for
+the m pair) and its op histogram is **58 Sigmoid + 58 Mul with zero HardSwish,
+Clip or HardSigmoid** — that is SiLU. `export_onnx.sh` names the file from its
+own `finetune_tag` convention whether or not the exporter rewrote anything, so
+**the filename is not evidence of the graph**; count the ops.
+
+**The rewrite is real but it is the QUANTIZER's, not the exporter's.**
+`map_silu_to_hswish: True` is a default of `quantize_with_mera_wrapper`'s
+`qtz_transform_params` (`mera_models/utils/utils.py:413`), so it is applied
+during quantization — which is why `qtz_report.json` records it and the ONNX
+does not contain it. Consequence: a **BF16** deployment, which bypasses the
+quantizer entirely, carries **no rewrite and no INT8**, and the two cannot be
+told apart by comparing BF16 against INT8. Note also that
+`quantize_model.py` passes `mixed_prec: true` with **`alpha: 0`** against the
+wrapper's default of 0.25, so the recipe asks for mixed precision and then sets
+its selection threshold to zero.
+
+### The INT8 recipe costs 34 % of the detections — BF16 recovers all of it
+
+Measured 2026-12-21 with `tools/e2e-compare`, 200 real COCO-2017 images from
+`~/mb-edgeai/voyager-sdk/data/coco2017_repr400`, the **same decoded pixels to
+every card**, conf 0.25 / IoU 0.70, DeepX as the paired reference:
+
+| card | boxes/img | max score | matched | missed | score × (median) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DeepX (reference) | 6.49 | 97.4 % | — | — | — |
+| Hailo | 6.32 | 97.1 % | 1219 | 79 | 1.006 (0.998) |
+| **Sakura INT8** (`deploy_yolov8s_perf`) | **4.33** | 95.0 % | 836 | **462** | **0.843 (0.855)** |
+| **Sakura BF16** (`deploy_yolov8s_bf16`) | **6.49** | 97.2 % | **1266** | **32** | **1.011 (1.002)** |
+
+**BF16 matches DeepX's box count exactly (1298 of 1298) and beats the Hailo
+control** — 1266 matched against 1219, 32 missed against 79. So the gap is
+**entirely the INT8 quantization recipe**. Four things it is NOT, each ruled
+out by measurement rather than argument:
+
+- **Not our decode or NMS.** Hailo through the identical `postprocess_yolo`
+  path scores 1.006× against DeepX, and matched boxes agree at IoU > 0.5.
+- **Not NMS merging.** With suppression nearly off (`MB_YOLO_IOU=0.95`) the
+  INT8 artifact's high-confidence misses went 22 → 24. No change.
+- **Not a score ceiling.** INT8 reaches 95.0 %.
+- **Not the topology.** Same ONNX, same ops; only the quantizer differs.
+
+**The INT8 failure is size-dependent and BF16's is not**, which is the clearest
+single signature. Miss rate by box area as a fraction of the image:
+
+| | <0.25 % | 0.25–1 % | 1–5 % | >5 % |
+| --- | ---: | ---: | ---: | ---: |
+| Hailo | 6 % | 9 % | 7 % | 3 % |
+| Sakura INT8 | **52 %** | 43 % | 38 % | **20 %** |
+| Sakura BF16 | **0 %** | 4 % | 4 % | **1 %** |
+
+And by the reference box's confidence — INT8 loses 37 objects DeepX scores
+above 0.70, where **BF16 and Hailo both lose none above 0.35**:
+
+| missed, by reference score | 0.25–0.35 | 0.35–0.50 | 0.50–0.70 | >0.70 |
+| --- | ---: | ---: | ---: | ---: |
+| Hailo | 65 | 11 | 3 | **0** |
+| Sakura INT8 | 159 | 156 | 110 | **37** |
+| Sakura BF16 | 29 | 3 | 0 | **0** |
+
+**MERA's own quality gate passed the INT8 build**: every node ≥ 99.2 "score",
+median 99.86, nothing below 90 — computed on **one** eval image, while 34 % of
+boxes were gone. Median per-tensor PSNR is **28.6 dB**, worst 21.1, and the
+damage is network-wide rather than concentrated in the detection head (head
+median 27.0 dB). **Do not read that gate as accuracy validation on the next
+model.** One caveat on provenance: `qtz_report.json` is overwritten per
+quantize run and the copy on disk names the **m** model, so its PSNR figures
+are indicative of the recipe rather than provably the s-model's own run; the
+`calib_count: 6` / `eval_count: 1` it records are the recipe's defaults either
+way.
+
+**WHAT BF16 COSTS, AND THE SCHEDULER CONFOUND — do not quote 65 fps as "BF16's
+speed".** End-to-end through `e2e-compare` (letterbox + infer + decode + NMS),
+one image × 400 reps, load time differenced out: INT8 **6.17 ms/frame
+(162 fps)** against BF16 **15.31 ms/frame (65 fps)**, i.e. **2.48×**. But the
+INT8 artifact is a **Performance**-scheduled compile and the BF16 one is
+**Simple**, and Performance is worth 1.37× on this model — so an unknown part
+of that 2.48× is the scheduler, not the precision. A Performance BF16 compile
+(~19 min, against the 9 s a Simple one took) is what settles it; it has not
+been run. Memory doubles too: 24 MB of deployment against 15 MB.
+
+**The remaining question is which half of the quantizer did the damage** — INT8
+with a 6-image calibration set, or the SiLU → HardSwish rewrite without the
+fine-tune that compensates for it. BF16 cannot separate them, because it
+bypasses both. Two cheap experiments do: re-quantize with
+`map_silu_to_hswish: False` at 6 images, and re-quantize with the rewrite but
+several hundred calibration images (the vendor README recommends MLPerf's
+500-image COCO calibration list, against the 6 the example ships). Neither has
+been run.
 
 ## The BrainChip Akida AKD1000 (2026-12-09)
 
@@ -3619,13 +4131,36 @@ not read the model name as its cost.
 
 ### How much of that runs on the accelerator
 
-**In this app: essentially all of it, by construction.** Everything under
-**Measurement choices** exists to keep host work out of the timed loop, so the
-frame rate is the accelerator. In a full pipeline the vendors differ in what
-they leave to the host — Hailo and DeepX bake NMS/decode into the artifact,
-MemryX's compiler crops a `_post` head off (which is why the fetcher
-deliberately does not extract it), and Axelera does quantize/pad, unpad/dequant
-and the whole DFL/sigmoid/NMS decode in host NumPy.
+**Mostly, but NOT entirely — and the exceptions are measured now (2026-12-20),
+so stop describing this as "all of it, by construction".** Everything under
+**Measurement choices** keeps *our* host work out of the timed loop, but two
+vendors put work there themselves, inside the call we time:
+
+| card | what the artifact does | where the post-processing runs | evidence |
+| --- | --- | --- | --- |
+| **DeepX M1** | raw head only — YOLOv8s outputs `[1,84,8400]`, SCRFD outputs raw multi-scale heads, ResNet-50 `[1,1000]` | **nothing on the host, and no NMS anywhere** | output shapes via `dxrt::InferenceEngine::GetOutputs()`; no ONNX blob in any `.dxnn` |
+| **MemryX MX3** | backbone only; the `<name>_post` head is deliberately never extracted | nothing — no post-processing at all | only `.dfp` on disk (documented, not measured) |
+| **Hailo-8** | the HEF *declares* a `YOLOV8-Post-Process` net_flow op | **the NMS runs on the HOST**, inside HailoRT | `libhailort/src/net_flow/ops/yolov8_post_process.cpp` is compiled into `libhailort`; `hailortcli parse-hef` shows the Op block. ResNet-50's HEF has no such op |
+| **SAKURA-II** | MERA splits the graph and says so in the artifact | **host** for the SCRFD layout transpose (`apache_tvm`) and the YOLOv8 DFL decode (`mera_block`) | see its own section; `RuntimeTvm::Run` and `RuntimeMeraBlock::Run` both live in `libmera2_runtime.so` |
+
+Axelera, separately, does quantize/pad, unpad/dequant and the whole
+DFL/sigmoid/NMS decode in host NumPy — but in a *pipeline*, not in our runner,
+which leaves outputs in raw padded device layout.
+
+**AN EARLIER VERSION OF THIS SAID "Hailo and DeepX bake NMS/decode into the
+artifact". Both halves were wrong in different ways.** Hailo bakes the NMS
+*definition* into the HEF but HailoRT *executes* it on the host; DeepX bakes
+nothing — the M1 has an on-chip PPU (`PPU_YOLO`, `PPU_POSE` in `libdxrt`) and
+our artifacts do not enable it, which the raw output shape proves. **Check
+where an op executes, not just where it is declared** — the two questions have
+different answers on both of these cards.
+
+**CONSEQUENCE FOR THE YOLO ROWS: the four cards are not doing equal work per
+frame.** MemryX stops before the decode, DeepX decodes on the NPU, the
+SAKURA-II decodes on the host, and Hailo decodes *and* runs NMS on the host.
+So Hailo's 490 fps on YOLOv8s is against strictly more work than DeepX's 133,
+and MemryX's 222 is against strictly less. The ranking survives; the margins
+are not like-for-like. Say so whenever a YOLO row is quoted across cards.
 
 **But in *op* terms even the worst case is negligible.** YOLOv8m on Axelera:
 the host touches 1.23 M input elements and 706 k output elements at a few ops
@@ -3796,6 +4331,16 @@ error stand. Note the separator is **`;`**, not `:`.
 
 No test suite. **Everything except the widgets is GTK-free and testable
 headlessly** — prefer this over driving the GUI, which belongs to the user:
+
+**But a headless driver is not the same process, and one whole class of fault
+is invisible to it.** `Glib::init()` runs in the GUI and in no driver, and it
+calls `std::locale::global(std::locale(""))` — which is what hid the SAKURA-II
+SCRFD load failure for eleven days behind nine green headless reproductions
+(see **THE GTK LOCALE BREAKS ANY DEPLOYMENT WITH A HOST-CPU SUBGRAPH**). When a
+fault reproduces in the GUI and nowhere else, **add `Glib::init()` to the
+driver before concluding anything about the GUI**; it links already and costs
+one line. The same applies to anything else the GTK main loop establishes
+before our code runs.
 
 - **Runners** — `Catalog.cpp Bench.cpp bench_runners.cpp bench_*.cpp`; a ~50-line
   main that calls `Catalog::discover()`, `make_runner(accel, mode)`, `load()`
@@ -4517,6 +5062,7 @@ see **API modes**.
 
 | Symptom | Real cause | Guard |
 |---|---|---|
+| **The three SAKURA-II SCRFD rows fail at load, every session, with a dmlc/TVM `Expect number` trace** — and nothing reproduces it headlessly | `Glib::init()` sets the **C++** global locale from the environment (`"C"` → `"en_US.UTF-8"`), giving `std::numpunct` a `,` thousands separator. MERA's bundled TVM parses a host-CPU subgraph's `mod.json` with dmlc's `JSONReader`, which reads ints via `std::istream >> int`, and line 19's `[0, 0, 0]` then sets failbit. The artifact is fine — strace shows all 933 bytes read correctly. Only the three SCRFDs have a `CPU_TVM` subgraph, so it looked model-specific | `ClassicNumericLocale`, an RAII guard in `bench_sakura.cpp` pinning `std::locale::classic()` across the load only — never process-wide, which would reformat every number the app prints. **`setlocale()` is NOT this**; it moves the C locale. Reproduce GUI-only faults by calling `Glib::init()` in the driver |
 | **Whole window freezes on "Stop benchmark"** (and once at startup, blocked in `memx_fops_open`) | `BenchEngine::stop()` joined the worker threads **on the GUI thread**. `stop_flag` is only tested *between* frames, so a worker blocked inside a vendor SDK call never reaches the check and the join never returns. Confirmed from `/proc/<pid>/task/*/wchan`: main thread in `futex_do_wait` (the join), one worker in `hailo_nnc_ioctl`, another in `do_msgrcv` (DXRT), total CPU delta 0 — a true deadlock. The startup freeze logged earlier as "probably stale device state" was the same bug with MemryX blocking; **that guess was wrong** | `stop()` signals and returns immediately; a detached reaper owns the workers (via `shared_ptr`, so they outlive the engine) and joins them. `stopping()` gates the Start button and drives a "Stopping — waiting for the device to release…" status. A card that never returns now leaks one thread instead of hanging the app. **Never join a worker from the GUI thread** |
 | INA228 bridges missing after a reboot, fine after unplug/replug | A udev rule whose filename sorts **before** `50-udev-default.rules` is overwritten by it — `MODE` is a plain assignment, last wins — so `11-ftdi.rules`' `0666` loses to the default `0664` and the nodes come up `root:root` unopenable. The devices are tagged `seat` but **not** `uaccess`, so logind grants no ACL either | Name it `99-ftdi.rules`, then `udevadm control --reload` + `udevadm trigger --action=add --subsystem-match=usb` (no replug needed). Diagnose with `udevadm test /sys/bus/usb/devices/<port>`, which prints every `MODE` assignment and its source rule |
 | `Gtk-CRITICAL … gtk_list_box_get_selected_row: assertion 'GTK_IS_LIST_BOX (box)' failed` then **`SIGSEGV` on exit** | Widget members are destroyed in **reverse declaration order**: `model_list_`/`pipeline_list_` are declared *after* `notebook_`, so they die first; destroying `notebook_` then emits `switch_page`, and that handler calls `current_subject()` → `get_selected_row()` on a dead `ListBox`. This is the exit crash that was "open, undiagnosed" for most of the project | `~ControlPanel` disconnects every stored `sigc::connection` (destructor body = the last moment all widgets are alive), and `~MainWindow` disconnects the 1 Hz tick first. **Any new widget-signal handler that reads another widget must be added to `conns_`** |

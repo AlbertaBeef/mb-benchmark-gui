@@ -113,6 +113,43 @@ void prepare_backend_environment() {
 #endif
 }
 
+// Which cards can run End-to-End. A STATIC TABLE, and it must agree with each
+// runner's own `supports_e2e()`: the panel has to answer this before any device
+// is opened, and make_runner() wants a device. They are checked against each
+// other at run time -- a card the table claims but the runner refuses fails
+// loudly with "no End-to-End path on this backend", it does not quietly drop
+// to model-only.
+//
+// What is missing is `run_frame_e2e()` itself -- a letterbox into that card's
+// own input buffer and a sync run -- NOT a decoder. Said that way since
+// 2026-12-28, because the mode no longer needs one: a model whose head this
+// host cannot decode runs End-to-End and reports no boxes. So the four
+// outstanding cards are outstanding for less than they were:
+//   MemryX   was blocked on the decode (its `<name>_post` head is deliberately
+//            never extracted). For a CLASSIFIER that blocker is now gone --
+//            what is left is writing the path.
+//   Axelera  same: the unpad/dequant was only ever needed to decode. The path
+//            itself is unwritten.
+//   Qualcomm outputs stay quantized on purpose -- dequantizing a detection
+//            head on that SoC costs more than the inference did. Again, only
+//            the boxes needed it.
+//   Akida    genuinely structural: one model per run, and the mesh is
+//            reprogrammed per sequence.
+bool accel_has_e2e(Accel a) {
+    switch (a) {
+        case Accel::Hailo:
+        case Accel::DeepX:
+        case Accel::Sakura:
+            return true;
+        case Accel::MemryX:
+        case Accel::Axelera:
+        case Accel::Qualcomm:
+        case Accel::Akida:
+            return false;
+    }
+    return false;
+}
+
 const char* api_mode_name(ApiMode m) {
     return m == ApiMode::Sync ? "Sync API" : "Async API";
 }

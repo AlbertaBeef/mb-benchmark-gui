@@ -103,6 +103,83 @@ Fetch parse_fetch(const std::string& s) {
 
 }  // namespace
 
+// Spelled as the CSV wants to read them: lower case, no spaces, so
+// `bench_mode` and `bench_source` can be grouped on without quoting.
+const char* bench_mode_name(BenchMode m) {
+    switch (m) {
+        case BenchMode::ModelOnly: return "model-only";
+        case BenchMode::EndToEnd:  return "end-to-end";
+    }
+    return "model-only";
+}
+
+const char* source_kind_name(SourceKind s) {
+    switch (s) {
+        case SourceKind::Synthetic: return "synthetic";
+        case SourceKind::File:      return "file";
+        case SourceKind::Camera:    return "camera";
+    }
+    return "synthetic";
+}
+
+const std::vector<std::string>& class_labels(const std::string& set) {
+    static std::map<std::string, std::vector<std::string>> cache;
+    auto it = cache.find(set);
+    if (it != cache.end()) return it->second;
+
+    std::vector<std::string> names;
+    if (!set.empty()) {
+        std::error_code ec;
+        // $MB_BENCH_LABELS_DIR exists for the same reason
+        // $MB_BENCH_MODELS_CONFIG does: every config path here resolves
+        // relative to the BINARY, so a headless driver built into a scratch
+        // directory finds no config at all and silently reports every class as
+        // "class 207" -- which reads exactly like a model with no labels.
+        const char* dir = std::getenv("MB_BENCH_LABELS_DIR");
+        const fs::path base = dir && *dir ? fs::path(dir)
+                                          : exe_dir() / ".." / "config";
+        const fs::path p =
+            fs::weakly_canonical(base / ("labels-" + set + ".txt"), ec);
+        std::ifstream in(p);
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() &&
+                   (line.back() == '\r' || line.back() == '\n'))
+                line.pop_back();
+            names.push_back(line);
+        }
+    }
+    return cache.emplace(set, std::move(names)).first->second;
+}
+
+std::string class_label_name(const std::vector<std::string>& labels, int cls,
+                             int classes) {
+    // A 1001-LONG VECTOR HAS A BACKGROUND CLASS AT INDEX 0, which is how the
+    // TF-derived MobileNets are exported. Ignoring it shifts every name by one
+    // -- the kind of wrong that reads perfectly until somebody checks it.
+    int idx = cls;
+    if (classes == 1001) {
+        if (cls == 0) return "background";
+        idx = cls - 1;
+    }
+    if (idx >= 0 && idx < static_cast<int>(labels.size()) &&
+        !labels[static_cast<std::size_t>(idx)].empty())
+        return labels[static_cast<std::size_t>(idx)];
+    return "class " + std::to_string(cls);
+}
+
+std::string source_label(const SourceSpec& s) {
+    std::string out = source_kind_name(s.kind);
+    // Kind first, then what identifies this particular one, so the column
+    // sorts and greps by kind. The camera is named by bus_info and never by
+    // /dev/videoN -- node numbers move between boots, so a logged "video0" is
+    // not the same camera twice.
+    if (s.kind == SourceKind::File && !s.file.empty()) out += " " + s.file;
+    if (s.kind == SourceKind::Camera && !s.camera_bus.empty())
+        out += " " + s.camera_bus;
+    return out;
+}
+
 const char* accel_name(Accel a) {
     switch (a) {
         case Accel::Hailo:   return "Hailo";
@@ -330,6 +407,12 @@ void Catalog::discover(std::vector<std::string>* notes) {
         sub.id = id;
         sub.name = s.value("name", id);
         sub.detail = s.value("detail");
+        // Absent is left empty rather than defaulted: "the config did not say"
+        // and "the config said classify" are different, and only the first is
+        // worth telling the user to go and fix.
+        sub.task = s.value("task");
+        sub.input = s.value("input");
+        sub.labels = s.value("labels");
         sub.is_pipeline = false;
 
         for (int i = 0; i < kAccelCount; ++i) {
@@ -365,9 +448,28 @@ void Catalog::discover(std::vector<std::string>* notes) {
         sub.id = id;
         sub.name = s.value("name", id);
         sub.detail = s.value("detail");
+        // Read for the record; a pipeline normally states neither, and both
+        // are answered from stage 0 below.
+        sub.task = s.value("task");
+        sub.input = s.value("input");
         sub.is_pipeline = true;
 
         const auto member_ids = split_list(s.value("members"));
+
+        // STAGE 0 DECIDES BOTH End-to-End QUESTIONS, because run_frame_e2e()
+        // runs stages_.front() and nothing else. Taken from the member model
+        // rather than restated here, so a pipeline cannot disagree with the
+        // model it is built from; an explicit key on the section still wins,
+        // which is the escape hatch for a cascade whose first stage is not
+        // what the catalog says it is.
+        if (!member_ids.empty()) {
+            for (const auto& m : models_) {
+                if (m.id != member_ids.front()) continue;
+                sub.stage0_task = sub.task.empty() ? m.task : sub.task;
+                sub.stage0_input = sub.input.empty() ? m.input : sub.input;
+                break;
+            }
+        }
         for (int i = 0; i < kAccelCount; ++i) {
             std::vector<BenchMember> stages;
             bool complete = !member_ids.empty();

@@ -240,6 +240,10 @@ add_executable(mb-benchmark
   src/Fetcher.cpp
   src/Bench.cpp
   src/bench_runners.cpp
+  src/frame_source.cpp
+  src/postprocess_yolo.cpp
+  src/postprocess_scrfd.cpp
+  src/StreamWindow.cpp
   ${GRESOURCE_C}
 )
 
@@ -342,6 +346,42 @@ if(MB_HAVE_PICOSCOPE)
   target_include_directories(mb-benchmark PRIVATE ${PS5000_INCLUDE_DIR})
   target_link_libraries(mb-benchmark PRIVATE ${PS5000_LIB})
   target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_PICOSCOPE=1)
+endif()
+
+# ---------------------------------------------------------------- Stream ---
+# Input sources for Stream mode (src/frame_source.cpp). V4L2 itself needs no
+# package at all -- <linux/videodev2.h> is in the kernel headers -- so a USB
+# camera works on any Linux host. These two are both OPTIONAL and only widen
+# what a source can decode:
+#
+#   libjpeg  MJPEG from the camera, and .jpg as a file source. Without it a
+#            camera that offers only MJPEG is refused with a clear note rather
+#            than opened and then failing per frame.
+#   OpenCV   video files as a looping source. Without it the file source still
+#            handles JPEG and binary PPM stills.
+#
+# Neither is required to build, because the default source is Synthetic and
+# must keep working on a host with no camera and no image libraries at all.
+pkg_check_modules(JPEG QUIET libjpeg)
+if(JPEG_FOUND)
+  target_include_directories(mb-benchmark PRIVATE ${JPEG_INCLUDE_DIRS})
+  target_link_libraries(mb-benchmark PRIVATE ${JPEG_LIBRARIES})
+  target_link_directories(mb-benchmark PRIVATE ${JPEG_LIBRARY_DIRS})
+  target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_JPEG=1)
+  message(STATUS "Stream: libjpeg found - MJPEG camera and JPEG files supported")
+else()
+  message(STATUS "Stream: libjpeg NOT found - YUYV cameras and PPM stills only")
+endif()
+
+pkg_check_modules(OPENCV QUIET opencv4)
+if(OPENCV_FOUND)
+  target_include_directories(mb-benchmark PRIVATE ${OPENCV_INCLUDE_DIRS})
+  target_link_libraries(mb-benchmark PRIVATE ${OPENCV_LIBRARIES})
+  target_link_directories(mb-benchmark PRIVATE ${OPENCV_LIBRARY_DIRS})
+  target_compile_definitions(mb-benchmark PRIVATE MB_HAVE_OPENCV=1)
+  message(STATUS "Stream: OpenCV ${OPENCV_VERSION} found - video files supported")
+else()
+  message(STATUS "Stream: OpenCV NOT found - file source handles stills only")
 endif()
 
 install(TARGETS mb-benchmark RUNTIME DESTINATION bin)

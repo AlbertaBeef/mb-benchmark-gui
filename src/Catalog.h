@@ -134,11 +134,106 @@ struct BenchSubject {
     std::string id;      // "yolov8s" / "track_yolov8s"
     std::string name;    // "YOLOv8s"
     std::string detail;  // "person detection · 640×640"
+    // WHAT THIS MODEL'S OUTPUT IS, from `task =` in the config -- the only
+    // per-model metadata the catalog has ever carried beyond its name.
+    //
+    // It exists for ONE question: can End-to-End decode this model? The panel
+    // has to answer that before a run starts, and until 2026-12-24 it could
+    // not -- it gated on the CARD alone (accel_has_e2e), so ResNet-50 in
+    // End-to-End left all three capable cards ticked, started, and sat at
+    // 0 fps on every one of them while each runner's supports_e2e() correctly
+    // refused. Three such runs are in logs/mb-benchmark-20261222-194949.csv.
+    //
+    // The value names the HEAD, not the job: "detect.scrfd" is as much a
+    // detector as "detect.yolov8" and this host cannot decode it, so a bare
+    // `detect` would have re-created the same bug one model over.
+    // Unstated means unknown, and unknown draws no boxes -- see has_e2e_head().
+    std::string task;
+    // WHAT THIS MODEL TAKES IN, from `input =` in the config: `image` or
+    // `audio`. The output above says whether the overlay can draw; this says
+    // whether End-to-End applies at all, and they are genuinely independent --
+    // DS-CNN is `classify` on an MFCC and ResNet-50 is `classify` on a frame.
+    // Unstated means unknown, and unknown is not offered -- has_image_input().
+    std::string input;
+    // WHICH NAMES ITS CLASS INDICES MEAN, from `labels =`. Only a classifier
+    // needs one, and only the overlay reads it -- a runner returns indices and
+    // has no business knowing what they are called. Empty means "print the
+    // index", which is what an unlabelled model honestly produces.
+    std::string labels;
     bool is_pipeline = false;
     std::vector<BenchMember> members[kAccelCount];
     // True when every stage's artifact is on disk for that accelerator. A
     // subject that is configured but not yet downloaded shows as pending.
     bool ready[kAccelCount] = {false, false, false, false, false, false, false};
+
+    // The detection head postprocess_yolo.{h,cpp} decodes. A second decoder
+    // means a second value here and a test that accepts both; it does NOT
+    // mean relaxing this to a prefix match on "detect".
+    static constexpr const char* kE2EHead = "detect.yolov8";
+
+    // ...AND HERE IS THAT SECOND VALUE (2026-12-28), decoded by
+    // postprocess_scrfd.{h,cpp}. It is a separate constant and a separate
+    // file because SCRFD shares no decode with YOLOv8 -- anchors instead of
+    // DFL, four distances instead of a centre and a size, nine tensors
+    // instead of one -- so the rule above is followed rather than bent.
+    static constexpr const char* kScrfdHead = "detect.scrfd";
+
+    // What End-to-End can actually push through a card: a frame.
+    static constexpr const char* kImageInput = "image";
+
+    // The head whose output is a class vector, i.e. the one the overlay can
+    // turn into a top-1. AN EMBEDDING IS NOT A CLASS VECTOR: OSNet's output is
+    // 1x1x512 and satisfies every shape test a classifier's does, so without
+    // this the view confidently reported "class 210, 1.3%" for a
+    // re-identification embedding. Same class of mistake as reading an SCRFD
+    // tensor as a YOLOv8 head -- shape is not a head.
+    static constexpr const char* kClassifyTask = "classify";
+
+    // MAY THIS SUBJECT BE RUN End-to-End AT ALL? Asked by the panel BEFORE any
+    // device is opened, so it answers from the catalog and not from an
+    // artifact -- the per-artifact half of the same question is
+    // BenchRunner::supports_e2e(), asked after load(), and both must say yes.
+    //
+    // THE TEST IS THE INPUT, NOT THE OUTPUT, and that correction is the whole
+    // of 2026-12-28. It was `task == kE2EHead` for one day, which refused
+    // every classifier, all three SCRFDs and both embedders -- eleven of the
+    // twelve rows -- on the grounds that their boxes could not be drawn. But
+    // End-to-End measures capture + pre-process + inference, and every one of
+    // those models has that cost; only the OVERLAY needs a decoder. Conflating
+    // the two questions threw away the mode for most of the catalog to protect
+    // a picture.
+    //
+    // DS-CNN is why this cannot be derived from `task`: it is `classify` like
+    // ResNet-50 and takes a 49x10 MFCC, not a frame. There is nothing to
+    // letterbox into it, so the catalog has to say.
+    bool has_image_input() const {
+        return stage_input() == kImageInput;
+    }
+
+    // Can the overlay draw boxes? A separate question, and the one `task`
+    // answers. False is not a refusal: the run goes ahead and reports no
+    // detections, which is what `no decode` in <vendor>_cfg records.
+    bool has_e2e_head() const {
+        const std::string& t = stage_task();
+        return t == kE2EHead || t == kScrfdHead;
+    }
+
+    // A PIPELINE ANSWERS FOR ITS FIRST STAGE, because run_frame_e2e() on every
+    // runner uses stages_.front() and nothing else -- there is no multi-stage
+    // End-to-End path anywhere in this tree. So a cascade in this mode is a
+    // measurement of its detector, and `bench_mode` says `end-to-end (stage 0)`
+    // rather than letting the row's name imply the whole chain ran.
+    //
+    // Set from the member model at parse time (Catalog.cpp), since a
+    // [pipeline:] section states neither key itself.
+    std::string stage0_task;
+    std::string stage0_input;
+    const std::string& stage_task() const {
+        return is_pipeline ? stage0_task : task;
+    }
+    const std::string& stage_input() const {
+        return is_pipeline ? stage0_input : input;
+    }
 
     bool configured(Accel a) const { return !members[accel_index(a)].empty(); }
     bool runnable(Accel a) const {
@@ -156,6 +251,59 @@ struct BenchSubject {
 // DeepX and MemryX ship both a blocking and an async/streaming surface; Axelera
 // and Qualcomm have no async inference API at all.
 enum class ApiMode { Sync, Async };
+
+// HOW MUCH WORK IS IN THE TIMED LOOP. A second axis, independent of `Source`
+// in frame_source.h: Source says where bytes come from, this says what is
+// measured around them. All six combinations are meaningful.
+//
+// ModelOnly is the pre-2026-12-20 behaviour and the DEFAULT, because it is
+// what every figure in docs/reports/accel-compare was taken with: the input
+// buffer is filled once at load() and the same bytes are pushed through the
+// device for the whole run, so the number is the accelerator and its SDK
+// rather than this host preparing a frame.
+//
+// EndToEnd adds per-frame capture, pre-processing and post-processing. Its
+// frame rate is NOT comparable with a ModelOnly one and its fps/W measures a
+// different thing -- which is why `bench_mode` is a CSV column rather than a
+// detail: without it two runs' rates are silently incomparable.
+enum class BenchMode { ModelOnly, EndToEnd };
+
+const char* bench_mode_name(BenchMode m);
+
+// Where Stream mode takes its bytes from. Synthetic is the default and is
+// bit-identical to the old fill_pattern() path -- see frame_source.h.
+enum class SourceKind { Synthetic, File, Camera };
+
+const char* source_kind_name(SourceKind s);
+
+// Resolved once per run and handed to every worker, so all cards in a run see
+// the same source description in the log.
+struct SourceSpec {
+    SourceKind kind = SourceKind::Synthetic;
+    std::string file;        // SourceKind::File
+    std::string camera_bus;  // SourceKind::Camera -- bus_info, NEVER /dev/videoN
+};
+
+// One line naming the source, kind first: "synthetic", "file <path>",
+// "camera <bus_info>". This is what the CSV's `bench_source` column carries,
+// so it lives here beside the enum rather than in the logger -- a second
+// spelling somewhere else is a second thing to keep in step.
+std::string source_label(const SourceSpec& s);
+
+// CLASS NAMES FOR A CLASSIFIER'S TOP-K, read from config/labels-<set>.txt
+// beside the binary like every other config file here. `set` is a model's
+// `labels =` key.
+//
+// A MISSING FILE IS A GAP, NOT A FAILURE: the overlay then prints "class 207"
+// instead of "golden retriever", which is still the model's answer. Losing the
+// whole top-5 because a text file moved would be the wrong trade. Loaded once
+// per set and cached; safe to call from the GTK thread only.
+const std::vector<std::string>& class_labels(const std::string& set);
+
+// `cls` -> a name, accounting for a 1001-long vector's leading background
+// class. Never empty: falls back to "class <n>".
+std::string class_label_name(const std::vector<std::string>& labels, int cls,
+                             int classes);
 
 struct BenchItem {
     std::string label;  // "YOLOv8s"
@@ -185,6 +333,23 @@ struct BenchItem {
     //   Qualcomm engines in flight per NSP
     // On a card offering both API modes, Sync forces it to 1 by definition.
     int depth = 4;
+    // Stream mode. Per RUN, not per card -- there is one input source, so
+    // these are the same for every item in a run (like the frame-rate cap and
+    // the fan, and unlike cores/depth/api_mode).
+    BenchMode mode = BenchMode::ModelOnly;
+    // End-to-End on a PIPELINE: only stage 0 is fed and timed, so the CSV must
+    // not record it as if the cascade ran. Set by ControlPanel::selection();
+    // MainWindow writes `end-to-end (stage 0)` into bench_mode when it is set.
+    bool e2e_stage0 = false;
+    // WHICH HEAD THE CATALOG SAYS THIS IS, so a runner decodes only what it was
+    // told to. `BenchSubject::stage_task()`, copied in because a runner has no
+    // Catalog -- and because SHAPE IS NOT A HEAD: DeepX's SCRFD-2.5G hands back
+    // a 3-D tensor with more than four channels, passed the old "looks like
+    // [1,84,8400]" test, and was decoded as YOLOv8 into one confident, entirely
+    // fictional box. Plausibly placed and consistently wrong is the hardest
+    // kind of wrong to see in a demo.
+    std::string task;
+    SourceSpec source;
     // Target frame rate for this run, 0 = unpaced. BenchEngine paces its own
     // loop from the same number, which is enough for a backend that submits
     // inside run_frame(). Backends whose producers free-run on their own

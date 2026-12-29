@@ -56,6 +56,15 @@ public:
         const std::vector<double>* telemetry = nullptr;
         std::string bench_state;                  // idle|starting|running|…
         std::string bench_model;
+        // WHAT WAS MEASURED, AND FROM WHAT. `bench_mode` is model-only or
+        // end-to-end — two different measurements whose frame rates are not
+        // comparable, so without this column two runs are silently read
+        // against each other. `bench_source` is "synthetic", "file <path>" or
+        // "camera <bus_info>"; it is free text and is quoted like bench_model.
+        // Both empty when no run is configured, never a default — "the run did
+        // not say" and "the run said synthetic" are different facts.
+        std::string bench_mode;
+        std::string bench_source;
         double target_fps = 0.0;                  // <= 0 → "max speed", logged empty
         const std::vector<std::string>* cfg = nullptr;
         const std::vector<double>* fps = nullptr;

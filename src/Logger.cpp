@@ -133,7 +133,12 @@ bool Logger::open(const std::string& path,
 
     std::string h = "time,host";
     for (const auto& c : telemetry) h += "," + c;
-    h += ",bench_state,bench_model,bench_target_fps";
+    // bench_mode/bench_source sit between the model and the cap: what ran,
+    // how it was measured, from what, at what rate limit. Inserted rather
+    // than appended, so the whole run context stays in one block — the
+    // plotter and every other reader parse by NAME, so column order is free
+    // (it has been reordered before, when the Accel enum went alphabetical).
+    h += ",bench_state,bench_model,bench_mode,bench_source,bench_target_fps";
     for (int i = 0; i < kAccelCount; ++i)
         h += "," + std::string(accel_vendor(accel_at(i))) + "_cfg";
     for (int i = 0; i < kAccelCount; ++i)
@@ -193,6 +198,10 @@ void Logger::write_row(const Row& r) {
 
     line += "," + r.bench_state;
     line += "," + quote(r.bench_model);
+    // bench_mode has no commas by construction; bench_source can carry a path
+    // or a bus id, so it is quoted. Telemetry stays unquoted either way.
+    line += "," + r.bench_mode;
+    line += "," + quote(r.bench_source);
     // <= 0 means "max speed", which is an absence of a target rather than a
     // target of zero — so it is written empty.
     line += "," + (r.target_fps > 0.0 ? num(r.target_fps) : std::string());

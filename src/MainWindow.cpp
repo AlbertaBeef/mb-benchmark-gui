@@ -187,6 +187,30 @@ MainWindow::MainWindow(AutomationPlan plan)
         [this] { set_panel_visible(panel_toggle_->get_active()); });
     header->pack_start(*panel_toggle_);
 
+    // The Stream window's own switch, beside the panel toggle because both
+    // answer "which surfaces are on screen". It exists so a window the user
+    // closed mid-run can be brought back -- without it, closing the stream
+    // would mean restarting the run to see it again.
+    stream_button_.set_icon_name("camera-video-symbolic");
+    stream_button_.set_tooltip_text(
+        "Show the Stream window (End-to-End mode draws every card's "
+        "detections on one frame)");
+    stream_button_.add_css_class("flat");
+    stream_button_.signal_toggled().connect([this] {
+        if (stream_button_sync_) return;   // following the window, not driving it
+        if (!stream_button_.get_active()) {
+            for_each_stream([](StreamWindow& w) { w.set_visible(false); });
+            return;
+        }
+        // Bring back whatever exists. Nothing does on a fresh session, so the
+        // button opens the combined view -- the arrangement a run has not yet
+        // chosen between, and the one that needs no card to be named.
+        bool any = false;
+        for_each_stream([&](StreamWindow& w) { w.present(); any = true; });
+        if (!any) stream_window().present();
+    });
+    header->pack_start(stream_button_);
+
     auto* about_btn = Gtk::make_managed<Gtk::Button>();
     about_btn->set_icon_name("help-about-symbolic");
     about_btn->set_tooltip_text("About");
@@ -871,12 +895,21 @@ MainWindow::MainWindow(AutomationPlan plan)
 
     tick_conn_ = Glib::signal_timeout().connect(
         sigc::mem_fun(*this, &MainWindow::on_tick), kIntervalMs);
+    // ~30 Hz, deliberately separate from the 1 Hz tick: an overlay refreshed
+    // once a second is a slideshow, and the 1 Hz tick is where the CSV row is
+    // written, which must not be coupled to a display rate.
+    stream_conn_ = Glib::signal_timeout().connect(
+        sigc::mem_fun(*this, &MainWindow::poll_stream), 33);
 }
 
 MainWindow::~MainWindow() {
     // Stop the tick first: it reads widgets and the engine, and must not fire
     // into a window that is already coming apart.
     tick_conn_.disconnect();
+    stream_conn_.disconnect();
+    // Before the engine goes: the views read frames out of it.
+    stream_win_.reset();
+    for (auto& w : card_wins_) w.reset();
     // Then join every worker before the widgets they report into go away.
     fetcher_.stop();
     engine_.stop();
@@ -910,9 +943,133 @@ void MainWindow::poll_downloads() {
         controls_->set_status(
             "Idle — " + std::to_string(st.errors.size()) +
             " model(s) could not be downloaded; see the log.");
+    } else if (const std::string blocked = controls_->e2e_block_status();
+               !blocked.empty()) {
+        // The panel already said this when the mode or the model changed; say
+        // it again rather than replacing it with "Idle", which would wipe the
+        // one explanation on screen within a second of it appearing.
+        controls_->set_status(blocked);
     } else {
         controls_->set_status("Idle — select a model and press Start.");
     }
+}
+
+// Created on first use so a model-only session never opens a second window.
+StreamWindow& MainWindow::stream_window() {
+    if (!stream_win_) {
+        stream_win_ = std::make_unique<StreamWindow>();
+        stream_win_->set_transient_for(*this);
+        // It hides rather than closes, so the toggle has to follow that or the
+        // button would claim the window is still up.
+        stream_win_->signal_hide().connect([this] { sync_stream_button(); });
+    }
+    return *stream_win_;
+}
+
+StreamWindow& MainWindow::card_window(Accel a) {
+    auto& w = card_wins_[accel_index(a)];
+    if (!w) {
+        w = std::make_unique<StreamWindow>();
+        w->set_card(a);
+        w->set_transient_for(*this);
+        // Closing ONE of several must not untick a button that still has
+        // windows behind it -- hence the shared handler, which asks whether
+        // ANY of them is left rather than assuming this was the last.
+        w->signal_hide().connect([this] { sync_stream_button(); });
+    }
+    return *w;
+}
+
+void MainWindow::for_each_stream(const std::function<void(StreamWindow&)>& fn) {
+    if (stream_win_) fn(*stream_win_);
+    for (auto& w : card_wins_)
+        if (w) fn(*w);
+}
+
+bool MainWindow::any_stream_visible() {
+    bool vis = false;
+    for_each_stream([&](StreamWindow& w) { vis = vis || w.get_visible(); });
+    return vis;
+}
+
+// Open the arrangement this run asked for. The two are exclusive: showing
+// both would draw every detection twice and make the per-card windows read
+// as a supplement rather than as the view.
+void MainWindow::start_stream_views(const std::vector<BenchItem>& items) {
+    const bool split = controls_->stream_per_card();
+    // Which class names this run's indices mean, from the catalog. Per RUN,
+    // like the mode and the source: one subject per run, so one label set.
+    const std::string labels = controls_->label_set();
+    // And which head produced the boxes, for the same reason and from the
+    // same place: one subject per run, so every item carries the same task.
+    const std::string head = items.empty() ? std::string() : items.front().task;
+    if (split) {
+        if (stream_win_) stream_win_->set_visible(false);
+        for (const auto& it : items) {
+            StreamWindow& w = card_window(it.accel);
+            w.clear();
+            w.set_labels(labels);
+            w.set_head(head);
+            w.set_status("Waiting for the first frame…");
+            w.present();
+        }
+    } else {
+        for (auto& w : card_wins_)
+            if (w) w->set_visible(false);
+        StreamWindow& w = stream_window();
+        w.clear();
+        w.set_labels(labels);
+        w.set_head(head);
+        w.set_status("Waiting for the first frame…");
+        w.present();
+    }
+    stream_button_sync_ = true;
+    stream_button_.set_active(true);
+    stream_button_sync_ = false;
+}
+
+// Take every Stream window off the screen and destroy it.
+//
+// DESTROYED RATHER THAN HIDDEN, so the next run cannot inherit a window still
+// holding the previous run's card filter, label set or cached frame -- the
+// per-card windows are built from the run's own item list, and a hidden one
+// from a four-card run would reappear on a one-card run. `set_visible(false)`
+// first because destroying a mapped transient window leaves the parent
+// momentarily without focus on this compositor.
+//
+// The button is resynced AFTER the set is empty, or it would read the windows
+// it is about to lose.
+void MainWindow::close_stream_views() {
+    stream_button_sync_ = true;
+    for_each_stream([](StreamWindow& w) { w.set_visible(false); });
+    stream_win_.reset();
+    for (auto& w : card_wins_) w.reset();
+    stream_button_.set_active(false);
+    stream_button_sync_ = false;
+}
+
+// The header toggle is one button for however many windows exist, so it
+// follows the set rather than any one of them.
+void MainWindow::sync_stream_button() {
+    if (stream_button_sync_) return;
+    stream_button_sync_ = true;
+    stream_button_.set_active(any_stream_visible());
+    stream_button_sync_ = false;
+}
+
+// ~30 Hz. Repeating timer, so it always returns true.
+bool MainWindow::poll_stream() {
+    if (!any_stream_visible()) return true;
+    // ONE take_display() FOR ALL OF THEM. It consumes the ring's edge, so a
+    // second call in the same poll returns false and every window after the
+    // first would freeze -- the per-card arrangement would have looked like
+    // three stalled cards and one live one.
+    BenchEngine::DisplayFrame df;
+    if (!engine_.take_display(df)) return true;
+    for_each_stream([&](StreamWindow& w) {
+        if (w.get_visible()) w.set_frame(df);   // each filters to its own card
+    });
+    return true;
 }
 
 Gtk::Expander& MainWindow::make_section(const char* title, Gtk::Widget& content,
@@ -1552,16 +1709,33 @@ void MainWindow::on_start_stop() {
         // hand is the user's and is left alone.
         if (scope_armed_by_run_) { controls_->set_scope_capture(false);
                                    scope_armed_by_run_ = false; }
+        // CLOSE THE WINDOWS, do not merely blank them. A stopped run leaving
+        // four empty black panes on screen is clutter the user then has to
+        // dismiss by hand, one per card -- and a blanked window with "Run
+        // stopped." in it is indistinguishable at a glance from a live one
+        // that has stalled. Start opens whatever the mode and the checkbox
+        // call for, so there is nothing here worth keeping open.
+        close_stream_views();
         return;                  // on_tick reports "stopping" / "stopped"
     }
 
     const auto items = controls_->selection();
     if (items.empty()) {
+        // Name the End-to-End reason when that is what emptied the selection:
+        // "enable at least one accelerator" is advice the user cannot act on
+        // when every card is greyed because of the MODEL.
+        const std::string blocked = controls_->e2e_block_status();
         controls_->set_status(
-            "Nothing to run — select a model and enable at least one "
-            "accelerator that has it compiled.");
+            !blocked.empty()
+                ? blocked
+                : std::string("Nothing to run — select a model and enable at "
+                              "least one accelerator that has it compiled."));
         return;
     }
+
+    // Open the Stream view for the mode that fills it -- one window, or one
+    // per card, as the checkbox says.
+    if (items.front().mode == BenchMode::EndToEnd) start_stream_views(items);
 
     begin_run(items);
 }
@@ -2258,6 +2432,22 @@ bool MainWindow::on_tick() {
         row.telemetry = &telem;
         row.bench_state = state;
         row.bench_model = run_items_.empty() ? std::string() : run_items_.front().label;
+        // How the run was measured, and from what. Both are per RUN -- every
+        // item carries the same pair -- so the first item answers for all of
+        // them. WITHOUT THESE TWO COLUMNS A FINISHED CSV CANNOT SAY WHICH MODE
+        // IT WAS, and a Model-only rate and an End-to-End rate are not the
+        // same measurement: they were being compared by eye from the input
+        // shape in <vendor>_cfg, which is an inference and not a reading.
+        // Empty between runs, exactly like bench_model.
+        if (!run_items_.empty()) {
+            row.bench_mode = bench_mode_name(run_items_.front().mode);
+            // A cascade in End-to-End runs stages_.front() on every runner and
+            // nothing else, so the row is the detector's rate, not the chain's.
+            // Said in the column rather than left to the reader: `bench_model`
+            // carries the pipeline's name either way.
+            if (run_items_.front().e2e_stage0) row.bench_mode += " (stage 0)";
+            row.bench_source = source_label(run_items_.front().source);
+        }
         row.target_fps = engine_.target_fps();
         row.cfg = &cfg;
         row.fps = &fps;

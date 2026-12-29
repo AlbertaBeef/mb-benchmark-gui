@@ -16,11 +16,15 @@
 #include <gtkmm/widget.h>
 
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include <memory>
+
 #include "Bench.h"
+#include "StreamWindow.h"
 #include "Automation.h"
 #include "Logger.h"
 #include "Catalog.h"
@@ -149,6 +153,45 @@ private:
     Gdk::RGBA accel_color_[kAccelCount];
 
     sigc::connection tick_conn_;  // disconnected before teardown
+
+    // ---- the Stream view --------------------------------------------------
+    //
+    // A WINDOW OF ITS OWN (see StreamWindow.h), fed by its own ~30 Hz timer
+    // rather than by the 1 Hz tick -- an overlay sampled once a second is a
+    // slideshow, and the 1 Hz tick is where the CSV row is written, which must
+    // not be coupled to a display rate. The poll is cheap when idle:
+    // take_display() returns false without copying anything.
+    //
+    // Created lazily, on the first End-to-End run, so a model-only session
+    // never opens a second window. Destroyed with this one.
+    std::unique_ptr<StreamWindow> stream_win_;
+    // ONE WINDOW PER CARD, when Inference -> Mode -> "Separate window per
+    // card" is ticked. Indexed in Accel order like everything else, and also
+    // created lazily: a card that has never run End-to-End has no window.
+    // The two arrangements are exclusive per run -- start_stream_views()
+    // opens one or the other -- but a window from an earlier run is kept,
+    // hidden, so the header toggle can bring exactly it back.
+    std::array<std::unique_ptr<StreamWindow>, kAccelCount> card_wins_;
+    Gtk::ToggleButton stream_button_;
+    bool stream_button_sync_ = false;   // true while the toggle is being driven
+    sigc::connection stream_conn_;
+    bool poll_stream();
+    StreamWindow& stream_window();      // creates it on first use
+    StreamWindow& card_window(Accel a);  // ditto, for one card
+    // Every stream window that exists, combined and per-card. The one place
+    // that knows there is more than one: show, hide, clear and feed all walk
+    // this, so a new arrangement cannot be half-wired.
+    void for_each_stream(const std::function<void(StreamWindow&)>& fn);
+    // True when at least one of them is on screen -- what the header toggle
+    // reflects, since it is one button for however many windows there are.
+    bool any_stream_visible();
+    // Point the header toggle at whether any of them is on screen.
+    void sync_stream_button();
+    // Destroy every Stream window. Called when a run stops -- see the comment
+    // in MainWindow.cpp for why they are destroyed and not hidden.
+    void close_stream_views();
+    // Open the views this run wants and present them.
+    void start_stream_views(const std::vector<BenchItem>& items);
     // Base text of the running-benchmark status line; per-tick failures are
     // appended to it, since the frame-rate legend no longer carries them.
     std::string run_status_;

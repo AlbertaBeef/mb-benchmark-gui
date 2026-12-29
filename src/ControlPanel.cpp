@@ -153,6 +153,59 @@ private:
     Gtk::Label* cards_ = nullptr;
 };
 
+// Wrap a built section body in a collapsible frame and append it. See the
+// declaration in ControlPanel.h for why the header is a row inside the frame
+// rather than the frame's own label widget.
+void ControlPanel::append_section(const char* title, Gtk::Widget& body,
+                                  bool expanded) {
+    auto* frame = Gtk::make_managed<Gtk::Frame>();
+    auto* outer = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+
+    auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+    header->set_margin_start(8);
+    header->set_margin_end(4);
+    header->set_margin_top(4);
+    header->set_margin_bottom(4);
+
+    // Bold, because that is what GtkFrame's own label is in Adwaita and the
+    // sections must not change weight just because the title moved inside the
+    // border.
+    auto* label = Gtk::make_managed<Gtk::Label>();
+    label->set_markup(std::string("<b>") + title + "</b>");
+    label->set_xalign(0.0);
+    label->set_hexpand(true);
+    header->append(*label);
+
+    // A flat Button, not a ToggleButton: the arrow direction already says
+    // which way it goes, so a checked background behind it would be a second
+    // statement of the same thing. Both icons are in Adwaita *and* Yaru --
+    // checked, because the header bar's panel toggle is one icon rather than
+    // two precisely because `sidebar-hide-symbolic` is Yaru-only and renders
+    // blank on stock Adwaita.
+    auto* disclose = Gtk::make_managed<Gtk::Button>();
+    disclose->add_css_class("flat");
+    disclose->set_valign(Gtk::Align::CENTER);
+    header->append(*disclose);
+
+    outer->append(*header);
+    outer->append(body);
+    frame->set_child(*outer);
+    append(*frame);
+
+    // The body's own visibility IS the state -- nothing is mirrored, so the
+    // button cannot disagree with what is on screen. In conns_: the handler
+    // reads and writes another widget (see ~ControlPanel).
+    const std::string name = title;
+    auto show_body = [&body, disclose, name](bool show) {
+        body.set_visible(show);
+        disclose->set_icon_name(show ? "pan-down-symbolic" : "pan-end-symbolic");
+        disclose->set_tooltip_text((show ? "Collapse " : "Expand ") + name);
+    };
+    show_body(expanded);
+    conns_.push_back(disclose->signal_clicked().connect(
+        [&body, show_body] { show_body(!body.get_visible()); }));
+}
+
 ControlPanel::ControlPanel(const Catalog& catalog)
     : Gtk::Box(Gtk::Orientation::VERTICAL, 8), catalog_(catalog) {
     set_margin(4);
@@ -188,7 +241,6 @@ ControlPanel::ControlPanel(const Catalog& catalog)
 
     // ---- inference: how to drive it, and how fast ----
     {
-        auto* frame = Gtk::make_managed<Gtk::Frame>("Inference");
         auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
         box->set_margin(8);
 
@@ -226,6 +278,96 @@ ControlPanel::ControlPanel(const Catalog& catalog)
             [this] { fps_spin_.set_sensitive(!max_speed_.get_active()); });
         box->append(*rate_row);
 
+        // --- mode: how much work is in the timed loop ---
+        // Radios rather than a check box: "Model-only" is not the absence of
+        // End-to-End, it is a different measurement, and a run must say which
+        // it took. Model-only is the default and is bit-identical to every
+        // figure taken before this control existed.
+        auto* mode_row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
+        mode_row->append(*row_label("Mode"));
+        mode_e2e_.set_group(mode_model_);
+        mode_model_.set_active(true);
+        mode_model_.set_tooltip_text(
+            "Time the vendor inference call only, on a buffer filled once at "
+            "load. This is what every figure in the reports was measured with.");
+        mode_e2e_.set_tooltip_text(
+            "Time the whole pipeline per frame: capture, pre-process, inference "
+            "and post-process, with the detections decoded and NMS'd. The rate "
+            "is NOT comparable with a Model-only one.");
+        mode_row->append(mode_model_);
+        mode_row->append(mode_e2e_);
+        stream_split_.set_tooltip_text(
+            "Open one Stream window per enabled card, each showing only that "
+            "card's own detections. Every window draws THE SAME FRAME - the "
+            "cards share one source - so this un-overlays the comparison "
+            "rather than losing it. Off: all cards on one image, each in its "
+            "own accent colour.");
+        mode_row->append(stream_split_);
+        conns_.push_back(mode_e2e_.signal_toggled().connect([this] {
+            refresh_source_sensitivity();
+            refresh_depth_sensitivity();   // End-to-End is Sync on every card
+            refresh_accel_sensitivity();   // cards with no End-to-End path grey
+        }));
+        box->append(*mode_row);
+
+        // --- source: where the bytes come from ---
+        // A GRID, one row per source, with that source's own control beside
+        // its radio. Three separate labelled rows put the camera combo two
+        // lines below the radio that selects it, so which control belonged to
+        // which choice had to be inferred from the label. Here the grid's
+        // second column sizes to the widest radio, so the controls line up
+        // without any of them being given a fixed width.
+        auto* src_grid = Gtk::make_managed<Gtk::Grid>();
+        src_grid->set_column_spacing(12);
+        src_grid->set_row_spacing(4);
+        src_file_.set_group(src_synth_);
+        src_cam_.set_group(src_synth_);
+        src_synth_.set_active(true);
+        src_synth_.set_tooltip_text(
+            "The fixed xorshift pattern every previous run used - identical "
+            "bytes on every card and every run, which is what makes two runs "
+            "comparable. Needs no camera and no file.");
+        src_file_.set_tooltip_text(
+            "An image, or a video when built with OpenCV. Loops forever. This "
+            "is the source to use for comparing cards End-to-End: a webcam "
+            "caps the whole pipeline at its own frame rate.");
+
+        src_grid->attach(*row_label("Source"), 0, 0);
+        src_grid->attach(src_synth_, 1, 0);
+        // Says what the default IS rather than leaving its row looking empty
+        // beside two rows that carry a control.
+        auto* synth_note = Gtk::make_managed<Gtk::Label>("fixed pattern, no device");
+        synth_note->set_xalign(0.0);
+        synth_note->add_css_class("dim-label");
+        src_grid->attach(*synth_note, 2, 0, 2, 1);
+
+        src_grid->attach(src_file_, 1, 1);
+        file_entry_.set_hexpand(true);
+        file_entry_.set_placeholder_text("path to an image or video");
+        file_entry_.set_tooltip_text(
+            "Absolute or relative to the working directory. A video needs the "
+            "OpenCV build; without it a still image still works.");
+        src_grid->attach(file_entry_, 2, 1, 2, 1);
+
+        src_grid->attach(src_cam_, 1, 2);
+        camera_combo_.set_hexpand(true);
+        src_grid->attach(camera_combo_, 2, 2);
+        camera_refresh_.set_tooltip_text(
+            "Re-scan for USB cameras. Nothing else notices one plugged in "
+            "after launch.");
+        conns_.push_back(camera_refresh_.signal_clicked().connect(
+            [this] { refresh_cameras(); refresh_source_sensitivity(); }));
+        src_grid->attach(camera_refresh_, 3, 2);
+
+        auto on_src = [this] { refresh_source_sensitivity(); };
+        conns_.push_back(src_synth_.signal_toggled().connect(on_src));
+        conns_.push_back(src_file_.signal_toggled().connect(on_src));
+        conns_.push_back(src_cam_.signal_toggled().connect(on_src));
+        box->append(*src_grid);
+
+        refresh_cameras();
+        refresh_source_sensitivity();
+
         // --- stagger ---
         // Off by default: every card starting in the same second is the
         // normal, comparable arrangement. On, the k-th enabled card (in the
@@ -253,8 +395,7 @@ ControlPanel::ControlPanel(const Catalog& catalog)
         }));
         box->append(*stagger_row);
 
-        frame->set_child(*box);
-        append(*frame);
+        append_section("Inference", *box);
     }
 
     // ---- Accelerators ----
@@ -270,7 +411,6 @@ ControlPanel::ControlPanel(const Catalog& catalog)
     // independently, so a card can be benchmarked while its traces are off
     // screen, or watched while it sits idle.
     {
-        auto* frame = Gtk::make_managed<Gtk::Frame>("Accelerators");
         auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
         box->set_margin(8);
         auto* grid = Gtk::make_managed<Gtk::Grid>();
@@ -588,13 +728,11 @@ ControlPanel::ControlPanel(const Catalog& catalog)
             ++grid_row;
         }
         box->append(*grid);
-        frame->set_child(*box);
-        append(*frame);
+        append_section("Accelerators", *box);
     }
 
     // ---- Graphs ----
     {
-        auto* frame = Gtk::make_managed<Gtk::Frame>("Graphs");
         auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
         box->set_margin(8);
 
@@ -691,8 +829,7 @@ ControlPanel::ControlPanel(const Catalog& catalog)
             if (!time_auto_.get_active()) sig_time_range_.emit();
         }));
 
-        frame->set_child(*box);
-        append(*frame);
+        append_section("Graphs", *box, /*expanded=*/false);
     }
 
     // ---- Telemetry ----
@@ -702,7 +839,6 @@ ControlPanel::ControlPanel(const Catalog& catalog)
     // the order their graphs appear in. A row is built only where the
     // instrument was found, so no control sits dead on a host without it.
     {
-        auto* frame = Gtk::make_managed<Gtk::Frame>("Telemetry");
         auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
         box->set_margin(8);
 
@@ -1034,8 +1170,7 @@ ControlPanel::ControlPanel(const Catalog& catalog)
             box->append(*fan_ctl_row_);
         }
 
-        frame->set_child(*box);
-        append(*frame);
+        append_section("Telemetry", *box, /*expanded=*/false);
     }
 
     // ---- run ----
@@ -1244,8 +1379,28 @@ void ControlPanel::select_first_runnable() {
     }
 }
 
+// Why End-to-End is not on offer for this subject. Returns "" when it is.
+// One place, because the tooltip, the status line and MainWindow's refusal
+// message must not be able to disagree about the reason.
+std::string ControlPanel::e2e_model_reason(const BenchSubject* s) {
+    if (!s || s->has_image_input()) return {};
+    const std::string in = s->stage_input();
+    const char* what = s->is_pipeline ? "pipeline's first stage" : "model";
+    if (in.empty())
+        return std::string("The catalog does not say what this ") + what +
+               " takes as input - add `input = " +
+               BenchSubject::kImageInput +
+               "` to its section in config/models.conf if it takes an image";
+    return std::string("This ") + what + " does not take an image (input = " +
+           in + "). End-to-End captures a frame, letterboxes it and pushes it "
+           "through the card, so there is nothing for it to do here";
+}
+
 void ControlPanel::refresh_accel_sensitivity() {
     const BenchSubject* s = current_subject();
+    const bool e2e = mode_e2e_.get_active();
+    const std::string model_reason = e2e ? e2e_model_reason(s) : std::string();
+    const bool subject_e2e = model_reason.empty();
     syncing_accels_ = true;
     for (int i = 0; i < kAccelCount; ++i) {
         const Accel a = accel_at(i);
@@ -1254,9 +1409,40 @@ void ControlPanel::refresh_accel_sensitivity() {
         // is gone with it, and greying now means only "no artifact".
         if (!accel_check_[i]) continue;
         const bool has_model = s && s->runnable(a);
-        accel_check_[i]->set_sensitive(has_model && !running_);
-        accel_check_[i]->set_active(has_model && accel_wanted_[i]);
-        if (!has_model) {
+        // End-to-End greys the cards that have no such path, for the same
+        // reason accel_present() hides a card that is not fitted: offering a
+        // configuration that is certain to fail is worse than not offering it.
+        // It is a SECOND meaning for greying -- the tooltip says which, and the
+        // alternative was a run that failed one card after loading the others.
+        //
+        // TWO TESTS, AND THE MODEL'S IS THE ONE THAT WAS MISSING. Until
+        // 2026-12-24 this asked about the CARD only, so a classifier left
+        // every capable card ticked: the run started, each runner's own
+        // supports_e2e() refused at load, and all of them sat at 0 fps for
+        // the whole run. The card test cannot catch that -- it knows nothing
+        // about the model -- which is what `input =` in models.conf is for.
+        //
+        // AND THE MODEL TEST WAS THEN TOO STRICT FOR A DAY: it asked for a
+        // decodable HEAD, which refused eleven of the twelve rows and all five
+        // pipelines, including the two that had been running and drawing boxes
+        // the day before. It asks about the INPUT now; the head only decides
+        // whether boxes appear.
+        const bool card_e2e = accel_has_e2e(a);
+        // One test for the MODE, one for the CARD. Neither asks about boxes
+        // any more -- see BenchSubject::has_image_input().
+        const bool ok = has_model && (!e2e || (card_e2e && subject_e2e));
+        accel_check_[i]->set_sensitive(ok && !running_);
+        accel_check_[i]->set_active(ok && accel_wanted_[i]);
+        if (e2e && !subject_e2e) {
+            // The model's reason, not the card's: it is the same on every
+            // card, so naming the card here would read as a card fault.
+            accel_check_[i]->set_tooltip_text(model_reason);
+        } else if (e2e && !card_e2e) {
+            accel_check_[i]->set_tooltip_text(
+                "No End-to-End path on this card yet - nothing letterboxes a "
+                "frame into its input buffer (see accel_has_e2e() in "
+                "bench_runners.cpp)");
+        } else if (!has_model) {
             const bool pending = s && s->configured(a);
             accel_check_[i]->set_tooltip_text(
                 !s ? "Select a model first"
@@ -1267,6 +1453,26 @@ void ControlPanel::refresh_accel_sensitivity() {
         }
     }
     syncing_accels_ = false;
+
+    // SAY IT WITHOUT A HOVER. A greyed checkbox with its reason hidden in a
+    // tooltip is how the 2026-12-22 session came to press Start three times.
+    // MainWindow's idle branch re-asserts the same string every tick, from
+    // the same function, so the two cannot drift apart.
+    if (const std::string st = e2e_block_status(); !st.empty()) set_status(st);
+}
+
+std::string ControlPanel::label_set() const {
+    const BenchSubject* s = current_subject();
+    return s ? s->labels : std::string();
+}
+
+std::string ControlPanel::e2e_block_status() const {
+    if (!mode_e2e_.get_active()) return {};
+    const BenchSubject* s = current_subject();
+    const std::string why = e2e_model_reason(s);
+    if (!s || why.empty()) return {};
+    return "<b>" + Glib::Markup::escape_text(s->name) +
+           "</b> cannot run End-to-End. " + Glib::Markup::escape_text(why) + ".";
 }
 
 std::vector<BenchItem> ControlPanel::selection() const {
@@ -1281,9 +1487,23 @@ std::vector<BenchItem> ControlPanel::selection() const {
         it.label = s->name;
         it.accel = a;
         it.members = s->members[i];
+        // Per run, not per card: there is one input source, so every item gets
+        // the same pair and the log can report them as run-wide columns.
+        it.mode = bench_mode();
+        // A cascade in End-to-End runs stage 0 and nothing else, so say so in
+        // the CSV rather than letting the row's name imply the whole chain.
+        it.e2e_stage0 = it.mode == BenchMode::EndToEnd && s->is_pipeline;
+        it.task = s->stage_task();
+        it.source = bench_source();
         if (a == Accel::MemryX) it.freq_mhz = memryx_freq_mhz();
         it.depth = depth(a);
-        it.api_mode = api_mode(a);
+        // END-TO-END IS SYNCHRONOUS BY DEFINITION, on every card. The
+        // detections drawn over a frame have to be that frame's -- an async
+        // queue decouples the result from the input, and an overlay on the
+        // wrong frame is worse than a slower one. Forced here, at the one
+        // place a BenchItem is built, so the status line, the CSV and the
+        // runner all agree about what ran; the API radios grey to show why.
+        it.api_mode = it.mode == BenchMode::EndToEnd ? ApiMode::Sync : api_mode(a);
         if (a == Accel::Axelera) it.cores = axelera_cores();
         if (a == Accel::Qualcomm) {
             it.nsps = qualcomm_nsps();
@@ -1299,6 +1519,81 @@ std::vector<BenchItem> ControlPanel::selection() const {
             out[k].start_delay_s = static_cast<double>(k) * d;
     }
     return out;
+}
+
+BenchMode ControlPanel::bench_mode() const {
+    return mode_e2e_.get_active() ? BenchMode::EndToEnd : BenchMode::ModelOnly;
+}
+
+SourceSpec ControlPanel::bench_source() const {
+    SourceSpec spec;
+    if (src_cam_.get_active()) {
+        spec.kind = SourceKind::Camera;
+        const int row = camera_combo_.get_active_row_number();
+        if (row >= 0 && static_cast<size_t>(row) < cameras_.size())
+            spec.camera_bus = cameras_[row].bus_info;
+    } else if (src_file_.get_active()) {
+        spec.kind = SourceKind::File;
+        spec.file = file_entry_.get_text();
+    } else {
+        spec.kind = SourceKind::Synthetic;
+    }
+    return spec;
+}
+
+void ControlPanel::refresh_cameras() {
+    // Keep the current choice across a re-scan by bus_info, not by row index:
+    // unplugging one camera renumbers every row below it.
+    std::string want;
+    const int row = camera_combo_.get_active_row_number();
+    if (row >= 0 && static_cast<size_t>(row) < cameras_.size())
+        want = cameras_[row].bus_info;
+
+    cameras_ = enumerate_cameras();
+    camera_combo_.remove_all();
+    int pick = -1;
+    for (size_t i = 0; i < cameras_.size(); ++i) {
+        // card (bus_info) -- the bus path is shown because two identical
+        // cameras are indistinguishable by name, and it is the id that is
+        // actually stored.
+        camera_combo_.append(cameras_[i].label());
+        if (!want.empty() && cameras_[i].bus_info == want) pick = static_cast<int>(i);
+    }
+    if (!cameras_.empty()) camera_combo_.set_active(pick >= 0 ? pick : 0);
+}
+
+bool ControlPanel::stream_per_card() const { return stream_split_.get_active(); }
+
+void ControlPanel::refresh_source_sensitivity() {
+    // Model-only draws nothing, so the choice between one window and several
+    // has no meaning there -- greyed rather than hidden, so the control does
+    // not appear and disappear as the mode is toggled. Locked during a run
+    // for the same reason the mode radios are: the windows are opened at
+    // Start and changing this mid-run would leave the run's own view behind.
+    stream_split_.set_sensitive(!running_ && mode_e2e_.get_active());
+
+    const bool cam = src_cam_.get_active();
+    const bool file = src_file_.get_active();
+    const bool have_cam = !cameras_.empty();
+
+    camera_combo_.set_sensitive(!running_ && cam && have_cam);
+    camera_refresh_.set_sensitive(!running_);
+    file_entry_.set_sensitive(!running_ && file);
+
+    // Greyed WITH ITS REASON, the rule the Accelerators rows follow: an empty
+    // combo that merely does not respond is indistinguishable from a broken
+    // one. The Camera radio itself stays live so the reason is reachable.
+    if (!have_cam) {
+        camera_combo_.set_tooltip_text(
+            "No USB camera found. Plug one in and press Refresh.");
+        src_cam_.set_tooltip_text(
+            "No USB camera found - press Refresh after plugging one in.");
+    } else {
+        camera_combo_.set_tooltip_text("Shared by every card in the run.");
+        src_cam_.set_tooltip_text(
+            "A USB camera, shared by every card in the run. Frames are dropped "
+            "rather than queued, so a card slower than the camera skips.");
+    }
 }
 
 double ControlPanel::target_fps() const {
@@ -1322,6 +1617,25 @@ ApiMode ControlPanel::api_mode(Accel a) const {
 // Depth is meaningless on a card running Sync (one frame by definition), so
 // each card's spin button follows its own API radio.
 void ControlPanel::refresh_depth_sensitivity() {
+    // The API radios go dead in End-to-End: it runs Sync on every card (see
+    // selection()), so leaving them live would let the panel claim a mode the
+    // run will not use.
+    const bool e2e = mode_e2e_.get_active();
+    for (int i = 0; i < kAccelCount; ++i) {
+        const char* why = e2e
+            ? "End-to-End runs synchronously on every card - the detections "
+              "drawn on a frame have to be that frame's."
+            : "";
+        if (api_sync_[i]) {
+            api_sync_[i]->set_sensitive(!running_ && !e2e);
+            api_sync_[i]->set_tooltip_text(why);
+        }
+        if (api_async_[i]) {
+            api_async_[i]->set_sensitive(!running_ && !e2e);
+            api_async_[i]->set_tooltip_text(why);
+        }
+    }
+
     // Axelera's control is a radio pair, not a spin, and it has no API-mode
     // radios to follow -- libaxruntime has no async path -- so it is live
     // whenever a run is not in progress.
@@ -1679,12 +1993,9 @@ void ControlPanel::set_running(bool running) {
     // next 1 Hz tick — and set_busy early-returns when its flag is unchanged, so
     // an unconditional re-enable here would never be undone.
     notebook_.set_sensitive(!running && !busy_);
-    // Per-card API radios: lock them all while a run is in flight, same as the
-    // other per-card settings.
-    for (int i = 0; i < kAccelCount; ++i) {
-        if (api_sync_[i]) api_sync_[i]->set_sensitive(!running);
-        if (api_async_[i]) api_async_[i]->set_sensitive(!running);
-    }
+    // The per-card API radios are locked in refresh_depth_sensitivity(), below:
+    // they follow BOTH `running_` and the Mode radios, and setting them here
+    // too would mean two places deciding the same thing.
     max_speed_.set_sensitive(!running);
     fps_spin_.set_sensitive(!running && !max_speed_.get_active());
     stagger_enabled_.set_sensitive(!running);
@@ -1694,6 +2005,12 @@ void ControlPanel::set_running(bool running) {
     qualcomm_nsps_.set_sensitive(!running);
     qualcomm_perf_.set_sensitive(!running);
     qualcomm_backend_.set_sensitive(!running);
+    mode_model_.set_sensitive(!running);
+    mode_e2e_.set_sensitive(!running);
+    src_synth_.set_sensitive(!running);
+    src_file_.set_sensitive(!running);
+    src_cam_.set_sensitive(!running);
+    refresh_source_sensitivity();
     refresh_depth_sensitivity();
     refresh_accel_sensitivity();
 }
